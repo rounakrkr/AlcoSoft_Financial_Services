@@ -89,6 +89,26 @@ _yahoo_failure_alerted = False  # F021: one-shot alert flag for Yahoo Finance ou
 _briefing_cache: dict = None
 _briefing_cache_time: float = 0.0
 BRIEFING_CACHE_SECONDS = 60  # Reload from disk every 60 seconds
+_strategy_cache_date = None
+
+
+def reset_daily_strategy_caches():
+    """Reset per-day strategy caches (seed history, gaps, failure flags, briefing)."""
+    global _yahoo_failure_alerted, _briefing_cache, _briefing_cache_time, _strategy_cache_date
+    _yfinance_cache.clear()
+    _yfinance_failed_until.clear()
+    _yfinance_failure_reason.clear()
+    _yahoo_failure_alerted = False
+    _gap_cache.clear()
+    _failed_order_cooldown.clear()
+    _briefing_cache = None
+    _briefing_cache_time = 0.0
+    _strategy_cache_date = datetime.now().date()
+    try:
+        from core.regime_filter import reset_regime_cache
+        reset_regime_cache()
+    except Exception:
+        pass
 logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 YAHOO_CHART_URL = "https://query2.finance.yahoo.com/v8/finance/chart/{symbol}"
 YAHOO_HEADERS = {
@@ -400,11 +420,14 @@ def _mark_yfinance_failed(symbol: str, reason: str) -> None:
 #   Return format: pd.DataFrame with columns Open/High/Low/Close/Volume (TZ-naive IST).
 # ════════════════════════════════════════════════════════════
 
-_UPSTOX_TOKEN: str = os.environ.get("UPSTOX_ACCESS_TOKEN", "").strip("'\" ")
-_UPSTOX_HEADERS: dict = {
-    "Accept": "application/json",
-    "Authorization": f"Bearer {_UPSTOX_TOKEN}",
-}
+def _get_upstox_headers() -> dict[str, str]:
+    """Read UPSTOX_ACCESS_TOKEN dynamically so runtime .env reloads take effect."""
+    token = os.environ.get("UPSTOX_ACCESS_TOKEN", "").strip("'\" ")
+    return {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+    }
+
 
 # Instrument key cache: {"RELIANCE": "NSE_EQ|INE002A01018", ...}
 _instrument_key_cache: dict[str, str] = {}
@@ -451,13 +474,21 @@ def _load_instrument_keys() -> dict[str, str]:
             for row in reader:
                 if sym_col is None:
                     sym_col = "tradingsymbol" if "tradingsymbol" in row else "trading_symbol"
-                sym = str(row.get(sym_col, "")).replace("-EQ", "").upper()
-                key = str(row.get("instrument_key", ""))
-                if sym and key and "NSE" in key:
-                    mapping[sym] = key
+                raw_sym = str(row.get(sym_col, "")).strip()
+                key = str(row.get("instrument_key", "")).strip()
+                if not key:
+                    continue
+                if key.startswith("NSE_EQ|"):
+                    sym = raw_sym.replace("-EQ", "").upper()
+                    if sym and sym not in mapping:
+                        mapping[sym] = key
+                elif key == "NSE_INDEX|Nifty 50":
+                    mapping["NIFTY"] = key
         _instrument_key_cache = mapping
         _instrument_key_cache_loaded = True
-        logger.info("[Upstox] Downloaded %d instrument keys.", len(mapping))
+        if mapping:
+            atomic_write_json(tokens_path, mapping, label="upstox tokens", log=logger)
+        logger.info("[Upstox] Downloaded %d NSE_EQ instrument keys.", len(mapping))
     except Exception as e:
         logger.error("[Upstox] Instrument key download failed: %s", e)
 
@@ -490,7 +521,7 @@ def _fetch_upstox_history(symbol: str, days: int = 5, interval: str = "5minute")
 
     url = f"https://api.upstox.com/v2/historical-candle/{instrument_key}/{api_interval}/{to_date}/{from_date}"
     try:
-        response = requests.get(url, headers=_UPSTOX_HEADERS, timeout=10)
+        response = requests.get(url, headers=_get_upstox_headers(), timeout=10)
     except requests.exceptions.RequestException as e:
         raise RuntimeError(f"[Upstox] Network error fetching {symbol}: {e}")
 
@@ -582,17 +613,16 @@ def _get_candles_with_yfinance_seed(symbol: str) -> list[dict]:
     # include_current=False; the indicator seed must match.
     candles = get_candle_history(symbol, include_current=False)
 
-    # If we have enough candles from WebSocket, we're good
-    if len(candles) >= 26:
-        _yfinance_cache.pop(symbol, None)  # Clear cache, we're self-sufficient
-        return candles
+    # Only skip Upstox historical seeding when WS alone holds full EMA50/200 depth
+    if len(candles) >= 250:
+        return candles[-250:]
 
-    # If we have cached Upstox seed data, use it (deduplicate at stitch boundary)
+    # Use cached Upstox seed merged with live WS candles so EMA50 never becomes NaN
     if symbol in _yfinance_cache:
         cached_seed = _yfinance_cache[symbol]
         ws_buckets  = {c["bucket"] for c in candles if c.get("bucket")}
         seed_unique = [c for c in cached_seed if c.get("bucket") not in ws_buckets]
-        merged = seed_unique + candles
+        merged = (seed_unique + candles)[-250:]
         if len(merged) >= 26:
             return merged
 
@@ -619,12 +649,12 @@ def _get_candles_with_yfinance_seed(symbol: str) -> list[dict]:
             for ts, row in hist.iterrows()
         ]
 
-        _yfinance_cache[symbol] = seed_candles
+        _yfinance_cache[symbol] = seed_candles[-250:]
 
         ws_buckets  = {c["bucket"] for c in candles if c.get("bucket")}
-        seed_unique = [c for c in seed_candles if c.get("bucket") not in ws_buckets]
-        merged  = seed_unique + candles
-        dropped = len(seed_candles) - len(seed_unique)
+        seed_unique = [c for c in _yfinance_cache[symbol] if c.get("bucket") not in ws_buckets]
+        merged  = (seed_unique + candles)[-250:]
+        dropped = len(_yfinance_cache[symbol]) - len(seed_unique)
         logger.info(
             "📦 %s — Combined: %d Upstox + %d WebSocket = %d total candles "
             "(dropped %d duplicate candles at stitch boundary)",
@@ -2127,11 +2157,18 @@ class StrategySetEvaluator:
     def __init__(self, condition_registry: dict[str, StrategyConditionFn]):
         self.condition_registry = condition_registry
 
-    def evaluate(self, side: str, ctx: StrategyEvaluationContext) -> dict | None:
+    def evaluate(
+        self,
+        side: str,
+        ctx: StrategyEvaluationContext,
+        direction: str | None = None,
+    ) -> dict | None:
         config = load_strategy_sets()
         set_defs = config.buy_sets if side == "buy" else config.sell_sets
 
         for set_def in set_defs:
+            if direction and hasattr(set_def, "matches_direction") and not set_def.matches_direction(direction):
+                continue
             if not _strategy_set_enabled(set_def.name):
                 continue
             condition_results = self._evaluate_conditions(set_def, ctx)
@@ -2600,14 +2637,14 @@ def _evaluate_buy_signal(stock: dict, briefing: dict) -> dict:
             return {"action": "WAIT", "reason": reason}
 
 
-    # Rule #2: Prevent BUY if any SELL strategy is currently triggering
+    # Rule #2: Prevent BUY if any SELL strategy for THIS direction is currently triggering
     sell_ctx = StrategyEvaluationContext(
         side="sell",
         indicator_df=df,
         pattern_df=pattern_df,
         ws_count=ws_count,
     )
-    sell_triggered_set = _strategy_set_evaluator.evaluate("sell", sell_ctx)
+    sell_triggered_set = _strategy_set_evaluator.evaluate("sell", sell_ctx, direction=direction)
     if sell_triggered_set:
         reason = f"Conflicting SELL strategy {sell_triggered_set['set_name']} also triggered (Rule #2)"
         logger.debug("BUY blocked | %s | %s", symbol, reason)
@@ -2669,7 +2706,8 @@ def _evaluate_math_signal(stock: dict, briefing: dict) -> dict:
         return {"action": "WAIT", "reason": "Marked AVOID"}
 
     # Rule #1: Max 1 completed trade per stock per day
-    if has_completed_trade_today(symbol):
+    _disable_rule_1 = bool(cfg("risk", "disable_once_per_day_rule", False))
+    if not _disable_rule_1 and has_completed_trade_today(symbol):
         reason = "Stock has already completed a full trade cycle today (Rule #1)"
         logger.debug("MATH BUY blocked | %s | %s", symbol, reason)
         return {"action": "WAIT", "reason": reason}
@@ -2719,14 +2757,14 @@ def _evaluate_math_signal(stock: dict, briefing: dict) -> dict:
             return {"action": "WAIT", "reason": reason}
 
 
-    # Rule #2: Prevent BUY if any SELL strategy is currently triggering
+    # Rule #2: Prevent BUY if any SELL strategy for THIS direction is currently triggering
     sell_ctx = StrategyEvaluationContext(
         side="sell",
         indicator_df=df,
         pattern_df=pattern_df,
         ws_count=ws_count,
     )
-    sell_triggered_set = _strategy_set_evaluator.evaluate("sell", sell_ctx)
+    sell_triggered_set = _strategy_set_evaluator.evaluate("sell", sell_ctx, direction=direction)
     if sell_triggered_set:
         reason = f"Conflicting SELL strategy {sell_triggered_set['set_name']} also triggered (Rule #2)"
         logger.debug("MATH BUY blocked | %s | %s", symbol, reason)
@@ -2808,20 +2846,31 @@ def _check_sell_signals(live_prices: dict[str, float]):
         })
         df = _build_indicators(df)
 
+        pos_direction = str(position.get("direction", "LONG")).upper()
         ctx = StrategyEvaluationContext(side="sell", indicator_df=df)
-        triggered_set = _strategy_set_evaluator.evaluate("sell", ctx)
+        triggered_set = _strategy_set_evaluator.evaluate("sell", ctx, direction=pos_direction)
         if not triggered_set:
             continue
 
         # ── R7 min_hold_time guard ────────────────────────────────
         # SELL_R7_EMA50_DYN_EXIT must NOT fire within the first
-        # r7_min_hold_candles (default 20) WS candles after entry.
-        # This prevents early EMA50 noise exits at the start of a trade.
+        # r7_min_hold_candles (default 4 candles = 20 min) after entry.
+        # Uses both WS candle delta and wall-clock elapsed candles (restart-safe).
         if triggered_set["set_name"] == "SELL_R7_EMA50_DYN_EXIT":
-            _min_hold = safe_int(cfg("risk", "r7_min_hold_candles", 20), 20)
+            _min_hold = safe_int(cfg("risk", "r7_min_hold_candles", 4), 4)
             _entry_ws  = safe_int(position.get("entry_ws_candles", 0), 0)
             _now_ws    = len(get_candle_history(symbol, include_current=False))
-            _elapsed   = _now_ws - _entry_ws
+            _ws_elapsed = max(0, _now_ws - _entry_ws) if _now_ws >= _entry_ws else 0
+            _time_elapsed = 0
+            _entry_time_raw = position.get("entry_time")
+            if _entry_time_raw:
+                try:
+                    _interval_sec = max(60, int(cfg("market_data", "candle_interval_seconds", 300)))
+                    _dt = datetime.fromisoformat(str(_entry_time_raw).replace("Z", "+00:00")).replace(tzinfo=None)
+                    _time_elapsed = max(0, int((datetime.now() - _dt).total_seconds() // _interval_sec))
+                except Exception:
+                    _time_elapsed = 0
+            _elapsed = max(_ws_elapsed, _time_elapsed)
             if _elapsed < _min_hold:
                 logger.debug(
                     "[R7 EMA50 Exit] %s — hold guard active: %d/%d candles elapsed. Skipping.",
@@ -2916,9 +2965,14 @@ def _can_open_new_position(stock: dict) -> bool:
         from core.trading_settings import get as cfg
         today = datetime.now().strftime('%Y-%m-%d')
         from core.state_manager import DB_PATH
-        conn = sqlite3.connect(DB_PATH)
-        row = conn.execute("SELECT exit_time FROM trades WHERE symbol = ? AND date = ? AND status != 'OPEN' AND exit_time IS NOT NULL ORDER BY id DESC LIMIT 1", (symbol, today)).fetchone()
-        conn.close()
+        conn = sqlite3.connect(DB_PATH, timeout=10)
+        try:
+            row = conn.execute(
+                "SELECT exit_time FROM trades WHERE symbol = ? AND date = ? AND status != 'OPEN' AND exit_time IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (symbol, today),
+            ).fetchone()
+        finally:
+            conn.close()
         if row and row[0]:
             exit_time = datetime.fromisoformat(row[0])
             seconds_since_exit = (datetime.now() - exit_time).total_seconds()
@@ -2991,8 +3045,214 @@ def _drop_incomplete_candle_if_present(hist, interval: str | None = None):
 #   MAIN ASYNC LOOP
 # ════════════════════════════════════════════════════════════
 
+async def _wait_or_shutdown(shutdown_event: asyncio.Event, timeout_sec: float):
+    """Sleep up to timeout_sec unless shutdown_event triggers sooner."""
+    try:
+        await asyncio.wait_for(shutdown_event.wait(), timeout=max(0.1, float(timeout_sec)))
+    except asyncio.TimeoutError:
+        pass
+
+
+def _run_strategy_tick_sync():
+    """Synchronous single strategy-loop tick (executed via asyncio.to_thread)."""
+    global _last_scan_log, _strategy_cache_date
+    _apply_trading_settings()
+    _load_adaptive_config()
+
+    now_dt = datetime.now()
+    today = now_dt.date()
+    now = now_dt.time()
+
+    if _strategy_cache_date != today:
+        reset_daily_strategy_caches()
+
+    # Engine liveness heartbeat — off-hours as well as market hours
+    try:
+        atomic_write_json(
+            "data/engine_heartbeat.json",
+            {"ts": time.time(), "at": now_dt.isoformat()},
+            label="engine heartbeat",
+        )
+    except Exception:
+        pass
+
+    # Honor dashboard emergency-squareoff request on every iteration
+    try:
+        _sess = get_trading_session_state()
+        if _sess.get("state") == "LIQUIDATING" and \
+           "EMERGENCY_SQUAREOFF_REQUESTED" in str(_sess.get("reason", "")):
+            logger.critical("🚨 Emergency Square-off Request detected (top-of-loop handler)")
+            from core.emergency_squareoff import trigger_emergency_squareoff
+            trigger_emergency_squareoff()
+            return 1.0
+    except Exception as _eso_err:
+        logger.error(f"Top-of-loop emergency squareoff handler failed: {_eso_err}")
+
+    if not _is_market_open(now):
+        return 30.0
+
+    # Ensure daily capital row exists even on restarts or post-9:05 startups
+    try:
+        from core.state_manager import initialize_daily_capital
+        initialize_daily_capital(require_trading_day=True)
+    except Exception:
+        pass
+
+    # Regime check (retries cleanly until 09:18 if initial ticks pending)
+    if bool(cfg("risk", "regime_filter_enabled", True)):
+        try:
+            _regime_is_bull_day()
+        except Exception as _re:
+            logger.warning(f"[RegimeFilter] Regime evaluation warning: {_re}")
+
+    briefing = _get_briefing_cached()
+    if not briefing:
+        logger.warning("No briefing. Waiting for screener picks...")
+        return LOOP_INTERVAL
+
+    if time.time() - _last_scan_log >= SCAN_LOG_INTERVAL:
+        _last_scan_log = time.time()
+        _log_full_scan(briefing)
+
+    live_prices = _get_live_prices(briefing)
+    _check_all_exits(live_prices)
+
+    if not entries_are_enabled():
+        state = get_trading_session_state()
+        reason = state.get("reason", "")
+
+        if state.get("state") == "LIQUIDATING" and "EMERGENCY_SQUAREOFF_REQUESTED" in reason:
+            logger.critical("🚨 Detecting Dashboard Emergency Square-off Request...")
+            try:
+                from core.emergency_squareoff import trigger_emergency_squareoff
+                trigger_emergency_squareoff()
+                return 1.0
+            except Exception as e:
+                logger.error(f"Failed to execute dashboard-triggered squareoff: {e}")
+
+        _prev_locked_key = getattr(run_strategy_loop, "_last_logged_locked_state", None)
+        _cur_locked_key = f"{state.get('state')}|{reason}"
+        if _prev_locked_key != _cur_locked_key:
+            logger.warning(
+                "Entries disabled by session state %s (%s). Exit checks continue; BUY scan skipped.",
+                state.get("state"),
+                reason,
+            )
+            run_strategy_loop._last_logged_locked_state = _cur_locked_key
+        else:
+            logger.debug(
+                "Entries still disabled: %s (%s).",
+                state.get("state"),
+                reason,
+            )
+        return LOOP_INTERVAL
+
+    # Update live capital file for dashboard
+    try:
+        from core.order_executor import get_capital_snapshot
+        capital_snapshot = get_capital_snapshot()
+        atomic_write_json(
+            "data/live_capital.json",
+            {
+                **capital_snapshot,
+                "capital": capital_snapshot.get("free_margin"),
+                "timestamp": datetime.now().isoformat(),
+            },
+            label="live capital",
+            log=logger,
+        )
+    except Exception:
+        logger.debug("Live capital snapshot update skipped", exc_info=True)
+
+    if now >= NO_NEW_TRADES:
+        return LOOP_INTERVAL
+
+    if check_max_daily_loss():
+        return LOOP_INTERVAL
+
+    _regime_enabled = bool(cfg("risk", "regime_filter_enabled", True))
+    if _regime_enabled and not _regime_is_bull_day() and not _regime_is_bear_day():
+        return LOOP_INTERVAL
+
+    open_count = len(get_open_positions())
+    if open_count >= MAX_POSITIONS:
+        return LOOP_INTERVAL
+
+    for stock in briefing.get("approved_stocks", []):
+        if open_count >= MAX_POSITIONS:
+            break
+        if not _can_open_new_position(stock):
+            continue
+        signal = _evaluate_buy_signal(stock, briefing)
+        if signal["action"] == "BUY":
+            if _regime_enabled:
+                is_long = signal.get("direction", "LONG") == "LONG"
+                if is_long and not _regime_is_bull_day():
+                    logger.debug("[RegimeFilter] Skipping BUY LONG — not a bull day.")
+                    continue
+                elif not is_long and not _regime_is_bear_day():
+                    logger.debug("[RegimeFilter] Skipping BUY SHORT — not a bear day.")
+                    continue
+
+            _log_triggered_strategy_set("BUY", signal)
+            trade = place_entry_order(
+                symbol         = signal["symbol"],
+                trading_symbol = stock.get("trading_symbol", signal["symbol"]),
+                entry_price    = signal["price"],
+                stop_loss      = signal["stop_loss"],
+                strategy       = signal["strategy"],
+                confidence     = signal.get("confidence", 0),
+                direction      = signal.get("direction", "LONG"),
+            )
+            if trade:
+                open_count += 1
+                _failed_order_cooldown.pop(signal["symbol"], None)
+            else:
+                _failed_order_cooldown[signal["symbol"]] = time.time()
+
+    cognition_syms = {s["ticker"] for s in briefing.get("approved_stocks", [])}
+    open_syms = {p["symbol"] for p in get_open_positions()}
+    for stock in briefing.get("watchlist", []):
+        if stock["ticker"] in cognition_syms:
+            continue
+        if open_count >= MAX_POSITIONS:
+            break
+        if stock["ticker"] in open_syms:
+            continue
+        if not _can_open_new_position(stock):
+            continue
+
+        signal = _evaluate_math_signal(stock, briefing)
+        if signal["action"] == "BUY":
+            if _regime_enabled:
+                is_long = signal.get("direction", "LONG") == "LONG"
+                if is_long and not _regime_is_bull_day():
+                    logger.debug("[RegimeFilter] Skipping math BUY LONG — not a bull day.")
+                    continue
+                elif not is_long and not _regime_is_bear_day():
+                    logger.debug("[RegimeFilter] Skipping math BUY SHORT — not a bear day.")
+                    continue
+            _log_triggered_strategy_set("BUY", signal)
+            trade = place_entry_order(
+                symbol         = signal["symbol"],
+                trading_symbol = stock.get("trading_symbol", signal["symbol"]),
+                entry_price    = signal["price"],
+                stop_loss      = signal["stop_loss"],
+                strategy       = signal["strategy"],
+                confidence     = signal.get("confidence", 0),
+                direction      = signal.get("direction", "LONG"),
+                risk_pct       = signal.get("risk_pct", MATH_RISK_PER_TRADE),
+            )
+            if trade:
+                open_count += 1
+                _failed_order_cooldown.pop(signal["symbol"], None)
+            else:
+                _failed_order_cooldown[signal["symbol"]] = time.time()
+
+    return LOOP_INTERVAL
+
+
 async def run_strategy_loop(shutdown_event: asyncio.Event):
-    global _last_scan_log
     try:
         strategy_set_config = load_strategy_sets()
         buy_set_count = len(strategy_set_config.buy_sets)
@@ -3012,220 +3272,13 @@ async def run_strategy_loop(shutdown_event: asyncio.Event):
     )
 
     while not shutdown_event.is_set():
+        sleep_sec = LOOP_INTERVAL
         try:
-            _apply_trading_settings()
-            _load_adaptive_config()
-
-            # Engine liveness heartbeat — the dashboard reads this to tell whether the
-            # engine process is alive before delegating an emergency squareoff (P2-2).
-            try:
-                from core.safe_io import atomic_write_json
-                atomic_write_json(
-                    "data/engine_heartbeat.json",
-                    {"ts": time.time(), "at": datetime.now().isoformat()},
-                    label="engine heartbeat",
-                )
-            except Exception:
-                pass
-
-            # P2-2 FIX: honor a dashboard emergency-squareoff request on EVERY iteration,
-            # regardless of market open/closed or entries state. Previously this was only
-            # checked inside the market-open + entries-disabled branch, so the panic button
-            # did nothing when the market was closed or the loop was sleeping.
-            try:
-                _sess = get_trading_session_state()
-                if _sess.get("state") == "LIQUIDATING" and \
-                   "EMERGENCY_SQUAREOFF_REQUESTED" in str(_sess.get("reason", "")):
-                    logger.critical("🚨 Emergency Square-off Request detected (top-of-loop handler)")
-                    from core.emergency_squareoff import trigger_emergency_squareoff
-                    trigger_emergency_squareoff()
-                    await asyncio.sleep(1)
-                    continue
-            except Exception as _eso_err:
-                logger.error(f"Top-of-loop emergency squareoff handler failed: {_eso_err}")
-
-            now = datetime.now().time()
-            if not _is_market_open(now):
-                await asyncio.sleep(30)
-                continue
-
-            # ── Regime pre-warm: run ONCE at market open (9:15 AM) ──
-            # Ensures Telegram alert fires at open, not on first buy signal.
-            _today = datetime.now().date()
-            if not hasattr(run_strategy_loop, "_regime_checked_date") or \
-               run_strategy_loop._regime_checked_date != _today:
-                if bool(cfg("risk", "regime_filter_enabled", True)):
-                    try:
-                        _regime_is_bull_day()  # warms cache + fires Telegram alert
-                        logger.info("[RegimeFilter] Pre-warmed at market open.")
-                    except Exception as _re:
-                        logger.warning(f"[RegimeFilter] Pre-warm failed: {_re}")
-                run_strategy_loop._regime_checked_date = _today
-
-            briefing = _get_briefing_cached()
-            if not briefing:
-                logger.warning("No briefing. Waiting for screener or cognition picks...")
-                await asyncio.sleep(LOOP_INTERVAL)
-                continue
-
-
-            # Periodic log: every tracked symbol, not just signal fires.
-            if time.time() - _last_scan_log >= SCAN_LOG_INTERVAL:
-                _last_scan_log = time.time()
-                _log_full_scan(briefing)
-
-            live_prices = _get_live_prices(briefing)
-            _check_all_exits(live_prices)
-
-            if not entries_are_enabled():
-                state = get_trading_session_state()
-                reason = state.get("reason", "")
-                
-                # Check for dashboard-requested emergency square-off
-                if state.get("state") == "LIQUIDATING" and "EMERGENCY_SQUAREOFF_REQUESTED" in reason:
-                    logger.critical("🚨 Detecting Dashboard Emergency Square-off Request...")
-                    try:
-                        from core.emergency_squareoff import trigger_emergency_squareoff
-                        trigger_emergency_squareoff()
-                        await asyncio.sleep(1) # Allow state transition to flush
-                        continue
-                    except Exception as e:
-                        logger.error(f"Failed to execute dashboard-triggered squareoff: {e}")
-                
-                # Log only once when state first becomes non-ACTIVE to avoid spam every 2s
-                _prev_locked_key = getattr(run_strategy_loop, "_last_logged_locked_state", None)
-                _cur_locked_key = f"{state.get('state')}|{reason}"
-                if _prev_locked_key != _cur_locked_key:
-                    logger.warning(
-                        "Entries disabled by session state %s (%s). Exit checks continue; BUY scan skipped.",
-                        state.get("state"),
-                        reason,
-                    )
-                    run_strategy_loop._last_logged_locked_state = _cur_locked_key
-                else:
-                    logger.debug(
-                        "Entries still disabled: %s (%s).",
-                        state.get("state"),
-                        reason,
-                    )
-                await asyncio.sleep(LOOP_INTERVAL)
-                continue
-
-            # Update live capital file for dashboard
-            try:
-                from core.order_executor import get_capital_snapshot
-                capital_snapshot = get_capital_snapshot()
-                atomic_write_json(
-                    "data/live_capital.json",
-                    {
-                        **capital_snapshot,
-                        "capital": capital_snapshot.get("free_margin"),
-                        "timestamp": datetime.now().isoformat(),
-                    },
-                    label="live capital",
-                    log=logger,
-                )
-            except Exception:
-                logger.debug("Live capital snapshot update skipped", exc_info=True)
-
-            if now >= NO_NEW_TRADES:
-                await asyncio.sleep(LOOP_INTERVAL)
-                continue
-
-            if check_max_daily_loss():
-                await asyncio.sleep(LOOP_INTERVAL)
-                continue
-
-            _regime_enabled = bool(cfg("risk", "regime_filter_enabled", True))
-            if _regime_enabled and not _regime_is_bull_day() and not _regime_is_bear_day():
-                # Choppy day: no new trades allowed at all. Skip all signal evaluations.
-                await asyncio.sleep(LOOP_INTERVAL)
-                continue
-
-            open_count = len(get_open_positions())
-            if open_count >= MAX_POSITIONS:
-                await asyncio.sleep(LOOP_INTERVAL)
-                continue
-
-            for stock in briefing.get("approved_stocks", []):
-                if open_count >= MAX_POSITIONS:
-                    break
-                if not _can_open_new_position(stock):
-                    continue
-                signal = _evaluate_buy_signal(stock, briefing)
-                if signal["action"] == "BUY":
-                    # ── Strategy 13 Master: Regime Filter ──
-                    _regime_enabled = bool(cfg("risk", "regime_filter_enabled", True))
-                    if _regime_enabled:
-                        is_long = signal.get("direction", "LONG") == "LONG"
-                        if is_long and not _regime_is_bull_day():
-                            logger.debug("[RegimeFilter] Skipping BUY LONG — not a bull day.")
-                            continue
-                        elif not is_long and not _regime_is_bear_day():
-                            logger.debug("[RegimeFilter] Skipping BUY SHORT — not a bear day.")
-                            continue
-
-                    _log_triggered_strategy_set("BUY", signal)
-                    trade = place_entry_order(
-                        symbol         = signal["symbol"],
-                        trading_symbol = stock.get("trading_symbol", signal["symbol"]),
-                        entry_price    = signal["price"],
-                        stop_loss      = signal["stop_loss"],
-                        strategy       = signal["strategy"],
-                        confidence     = signal.get("confidence", 0),
-                        direction      = signal.get("direction", "LONG"),
-                    )
-                    if trade:
-                        open_count += 1
-                        _failed_order_cooldown.pop(signal["symbol"], None)  # success pe reset
-                    else:
-                        _failed_order_cooldown[signal["symbol"]] = time.time()  # fail pe mark
-
-            # Math watchlist excludes cognition picks (no overlap).
-            cognition_syms = {s["ticker"] for s in briefing.get("approved_stocks", [])}
-            open_syms = {p["symbol"] for p in get_open_positions()}
-            for stock in briefing.get("watchlist", []):
-                if stock["ticker"] in cognition_syms:
-                    continue
-                if open_count >= MAX_POSITIONS:
-                    break
-                if stock["ticker"] in open_syms:
-                    continue
-                if not _can_open_new_position(stock):
-                    continue
-
-                signal = _evaluate_math_signal(stock, briefing)
-                if signal["action"] == "BUY":
-                    # ── Strategy 13 Master: Regime Filter ──
-                    _regime_enabled = bool(cfg("risk", "regime_filter_enabled", True))
-                    if _regime_enabled:
-                        is_long = signal.get("direction", "LONG") == "LONG"
-                        if is_long and not _regime_is_bull_day():
-                            logger.debug("[RegimeFilter] Skipping math BUY LONG — not a bull day.")
-                            continue
-                        elif not is_long and not _regime_is_bear_day():
-                            logger.debug("[RegimeFilter] Skipping math BUY SHORT — not a bear day.")
-                            continue
-                    _log_triggered_strategy_set("BUY", signal)
-                    trade = place_entry_order(
-                        symbol         = signal["symbol"],
-                        trading_symbol = stock.get("trading_symbol", signal["symbol"]),
-                        entry_price    = signal["price"],
-                        stop_loss      = signal["stop_loss"],
-                        strategy       = signal["strategy"],
-                        confidence     = signal.get("confidence", 0),
-                        direction      = signal.get("direction", "LONG"),
-                        risk_pct = signal.get("risk_pct", MATH_RISK_PER_TRADE),   # or directly MATH_RISK_PER_TRADE
-                    )
-                    if trade:
-                        open_count += 1
-                    else:
-                        _failed_order_cooldown[signal["symbol"]] = time.time()
-
+            sleep_sec = await asyncio.to_thread(_run_strategy_tick_sync)
         except Exception as e:
             logger.error(f"Strategy loop error: {e}", exc_info=True)
 
-        await asyncio.sleep(LOOP_INTERVAL)
+        await _wait_or_shutdown(shutdown_event, sleep_sec)
 
     logger.info("Strategy loop stopped.")
 

@@ -5,6 +5,7 @@
 # ============================================================
 
 import logging
+import threading
 import time
 from enum import Enum
 from datetime import datetime, timedelta
@@ -42,20 +43,23 @@ class CircuitBreaker:
         self.recovery_timeout = recovery_timeout
         self.expected_exception = expected_exception
         
+        self._lock = threading.RLock()
         self.failure_count = 0
         self.success_count = 0
         self.last_failure_time = None
+        self.auto_recover = True
         self.state = CircuitState.CLOSED
     
     def is_open(self) -> bool:
         """Check if circuit is open (blocking)."""
-        if self.state == CircuitState.OPEN:
-            if self._should_attempt_reset():
-                self.state = CircuitState.HALF_OPEN
-                logger.warning(f"🔌 [{self.name}] Circuit HALF_OPEN - testing recovery...")
-                return False
-            return True
-        return False
+        with self._lock:
+            if self.state == CircuitState.OPEN:
+                if self.auto_recover and self._should_attempt_reset():
+                    self.state = CircuitState.HALF_OPEN
+                    logger.warning(f"🔌 [{self.name}] Circuit HALF_OPEN - testing recovery...")
+                    return False
+                return True
+            return False
     
     def _should_attempt_reset(self) -> bool:
         """Check if enough time has passed to retry."""
@@ -77,41 +81,48 @@ class CircuitBreaker:
         except self.expected_exception as e:
             self._on_failure()
             logger.error(f"❌ [{self.name}] Call failed: {e} ({self.failure_count}/{self.failure_threshold})")
-            if self.state == CircuitState.OPEN:
-                return default
+            with self._lock:
+                if self.state == CircuitState.OPEN:
+                    return default
             raise
     
     def _on_success(self):
         """Record successful call."""
-        if self.state == CircuitState.HALF_OPEN:
-            logger.info(f"✅ [{self.name}] Recovery successful - circuit CLOSED")
+        with self._lock:
+            if self.state == CircuitState.HALF_OPEN:
+                logger.info(f"✅ [{self.name}] Recovery successful - circuit CLOSED")
+                self.state = CircuitState.CLOSED
+                self.failure_count = 0
+                self.success_count = 0
+                self.last_failure_time = None
+                self.auto_recover = True
+            else:
+                self.failure_count = 0
+                self.success_count += 1
+    
+    def _on_failure(self):
+        """Record failed call."""
+        with self._lock:
+            self.failure_count += 1
+            self.last_failure_time = datetime.now()
+            
+            if self.failure_count >= self.failure_threshold:
+                self.state = CircuitState.OPEN
+                self.auto_recover = True
+                logger.critical(
+                    f"🔴 [{self.name}] Circuit OPEN after {self.failure_count} failures - "
+                    f"will retry in {self.recovery_timeout}s"
+                )
+    
+    def reset(self):
+        """Manually reset the circuit."""
+        with self._lock:
+            logger.info(f"🔄 [{self.name}] Manual reset")
             self.state = CircuitState.CLOSED
             self.failure_count = 0
             self.success_count = 0
             self.last_failure_time = None
-        else:
-            self.failure_count = 0
-            self.success_count += 1
-    
-    def _on_failure(self):
-        """Record failed call."""
-        self.failure_count += 1
-        self.last_failure_time = datetime.now()
-        
-        if self.failure_count >= self.failure_threshold:
-            self.state = CircuitState.OPEN
-            logger.critical(
-                f"🔴 [{self.name}] Circuit OPEN after {self.failure_count} failures - "
-                f"will retry in {self.recovery_timeout}s"
-            )
-    
-    def reset(self):
-        """Manually reset the circuit."""
-        logger.info(f"🔄 [{self.name}] Manual reset")
-        self.state = CircuitState.CLOSED
-        self.failure_count = 0
-        self.success_count = 0
-        self.last_failure_time = None
+            self.auto_recover = True
 
 
 # Global circuit breakers for critical systems
@@ -142,12 +153,25 @@ def get_status() -> dict:
     }
 
 
+get_all_status = get_status
+
+
 def halt_all_trading(reason: str):
-    """Emergency halt - open all trading circuits."""
+    """Emergency daily entry halt — blocks new entries/strategy without blinding risk-reducing exits."""
     logger.critical(f"🛑 EMERGENCY HALT: {reason}")
+    for name in ("strategy", "order"):
+        breaker = get_breaker(name)
+        with breaker._lock:
+            breaker.state = CircuitState.OPEN
+            breaker.auto_recover = False
+            breaker.last_failure_time = datetime.now()
+    logger.critical("Entry & strategy circuits OPEN for today — risk-reducing exits remain active")
+
+
+def reset_all_breakers():
+    """Reset all circuits (used cleanly at new trading day rollover)."""
     for breaker in breakers.values():
-        breaker.state = CircuitState.OPEN
-    logger.critical("All trading circuits are OPEN - system halted")
+        breaker.reset()
 
 
 if __name__ == "__main__":

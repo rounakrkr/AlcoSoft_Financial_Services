@@ -256,53 +256,44 @@ def validate_and_fix_session_before_order() -> bool:
 def _extract_token_and_sid_from_client(client) -> tuple[Optional[str], Optional[str]]:
     """
     🔐 CRITICAL: Extract BOTH token AND sid from NeoAPI client.
-    Returns (token, sid) tuple. Tries multiple attribute names.
+    Prefers api_client.configuration (Trade-scoped) over client.access_token.
     """
-    # Extract token
-    token_attrs = [
-        "access_token",      # Standard
-        "_access_token",     # Private
-        "token",             # Generic
-        "_token",            # Private
-    ]
-    
     token = None
-    for attr in token_attrs:
-        try:
-            val = getattr(client, attr, None)
-            if val and isinstance(val, str) and len(val) > 50:
-                token = val
-                break
-        except Exception:
-            pass
-    
-    # Extract sid
     sid = None
-    sid_attrs = [
-        "sid",
-        "session_id",
-        "_sid",
-        "_session_id",
-    ]
-    
-    for attr in sid_attrs:
-        try:
-            val = getattr(client, attr, None)
-            if val and isinstance(val, str) and len(val) > 10:
-                sid = val
-                break
-        except Exception:
-            pass
-    
-    # Also try to extract from configuration if already set
+
+    try:
+        if hasattr(client, 'api_client') and hasattr(client.api_client, 'configuration'):
+            cfg_obj = client.api_client.configuration
+            cfg_tok = getattr(cfg_obj, 'access_token', None) or getattr(cfg_obj, 'edit_token', None)
+            if cfg_tok and isinstance(cfg_tok, str) and len(cfg_tok) > 50:
+                token = cfg_tok
+            cfg_sid = getattr(cfg_obj, 'edit_sid', None)
+            if cfg_sid and isinstance(cfg_sid, str) and len(cfg_sid) > 5:
+                sid = cfg_sid
+    except Exception:
+        pass
+
+    # Fallback: extract token from client attributes
+    if not token:
+        for attr in ("access_token", "_access_token", "token", "_token"):
+            try:
+                val = getattr(client, attr, None)
+                if val and isinstance(val, str) and len(val) > 50:
+                    token = val
+                    break
+            except Exception:
+                pass
+
+    # Fallback: extract sid from client attributes
     if not sid:
-        try:
-            if hasattr(client, 'api_client') and hasattr(client.api_client, 'configuration'):
-                sid = getattr(client.api_client.configuration, 'edit_sid', None)
-                if sid and isinstance(sid, str):
-                    logger.debug(f"Found sid in client.api_client.configuration.edit_sid")
-        except Exception:
-            pass
+        for attr in ("sid", "session_id", "_sid", "_session_id"):
+            try:
+                val = getattr(client, attr, None)
+                if val and isinstance(val, str) and len(val) > 10:
+                    sid = val
+                    break
+            except Exception:
+                pass
     
     if not token:
         logger.warning("Could not extract token from NeoAPI client")

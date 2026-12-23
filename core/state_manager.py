@@ -4,14 +4,16 @@ import os
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from core.safe_io import atomic_write_json, safe_float, safe_int, safe_read_json
 
 
 logger = logging.getLogger(__name__)
 
-_lock = threading.Lock()
+_lock = threading.RLock()
+_wal_enabled = False
+_last_stale_briefing_alert_ts = 0.0
 
 DB_PATH = "data/alcosoft.db"
 POSITIONS_PATH = "data/positions.json"
@@ -34,11 +36,14 @@ os.makedirs("data", exist_ok=True)
 
 @contextmanager
 def _get_conn():
+    global _wal_enabled
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout = 30000")
-        conn.execute("PRAGMA journal_mode = WAL")
+        if not _wal_enabled:
+            conn.execute("PRAGMA journal_mode = WAL")
+            _wal_enabled = True
         yield conn
         conn.commit()
     except Exception:
@@ -201,76 +206,171 @@ def initialize_db():
         _add_column_if_missing(conn, "trades", "tsl_activated", "BOOLEAN DEFAULT 0")
         _add_column_if_missing(conn, "trades", "tsl_activation_price", "REAL")
         _add_column_if_missing(conn, "trades", "tsl_mode", "TEXT DEFAULT 'trailing'")
+        _add_column_if_missing(conn, "trades", "entry_ws_candles", "INTEGER DEFAULT 0")
         _add_column_if_missing(conn, "daily_stats", "agent_decision_calls", "INTEGER DEFAULT 0")
         _add_column_if_missing(conn, "daily_stats", "broker_buying_power", "REAL")
         _add_column_if_missing(conn, "daily_stats", "realized_equity", "REAL")
         _add_column_if_missing(conn, "daily_stats", "unrealized_pnl", "REAL")
         _add_column_if_missing(conn, "daily_stats", "estimated_total_equity", "REAL")
+
+        # Performance indexes for high-frequency loop, dashboard, and reflection queries
+        conn.executescript("""
+            CREATE INDEX IF NOT EXISTS idx_trades_status_qty ON trades(status, quantity);
+            CREATE INDEX IF NOT EXISTS idx_trades_date_status ON trades(date, status);
+            CREATE INDEX IF NOT EXISTS idx_trades_symbol_date_status ON trades(symbol, date, status);
+            CREATE INDEX IF NOT EXISTS idx_agent_log_ts ON agent_decision_log(timestamp);
+            CREATE INDEX IF NOT EXISTS idx_cand_sym_tf_time ON historical_candles(symbol, timeframe, bucket_time);
+        """)
+
         _migrate_agent_decision_log(conn)
         _repair_invalid_open_positions(conn)
 
     logger.info("Database initialized.")
 
 
-def initialize_daily_capital():
-    """
-    FX11-D FIX: Daily Capital Re-Anchoring
-    Initializes capital_start strictly before trading begins.
-    """
-    today = datetime.now().strftime("%Y-%m-%d")
-    with _get_conn() as conn:
-        row = conn.execute("SELECT capital_start FROM daily_stats WHERE date = ?", (today,)).fetchone()
-        if row and row["capital_start"] is not None:
-            return  # Already locked in
+def prune_old_historical_candles(keep_days: int = 45, run_vacuum: bool = False) -> int:
+    """Prune old intraday historical_candles rows beyond `keep_days` to keep DB compact."""
+    cutoff = (datetime.now() - timedelta(days=max(7, int(keep_days)))).strftime("%Y-%m-%d")
+    deleted = 0
+    with _lock:
+        try:
+            with _get_conn() as conn:
+                cur = conn.execute(
+                    "DELETE FROM historical_candles WHERE substr(bucket_time, 1, 10) < ?",
+                    (cutoff,),
+                )
+                deleted = cur.rowcount or 0
+            if run_vacuum and deleted > 0:
+                vconn = sqlite3.connect(DB_PATH, timeout=30)
+                try:
+                    vconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    vconn.execute("VACUUM")
+                finally:
+                    vconn.close()
+        except Exception as exc:
+            logger.warning("Failed pruning old historical_candles: %s", exc)
+    return deleted
 
-        if len(get_open_positions()) > 0:
-            logger.warning("Skipping capital_start initialization: positions are open.")
+
+def expire_stale_paper_open_positions() -> int:
+    """Close/expire orphaned prior-day PAPER INTRADAY open positions after crashes."""
+    mode = os.getenv("TRADING_MODE", "PAPER").strip().upper()
+    strategy_type = os.getenv("STRATEGY_TYPE", "INTRADAY").strip().upper()
+    if mode != "PAPER" or strategy_type != "INTRADAY":
+        return 0
+    today = datetime.now().strftime("%Y-%m-%d")
+    now = datetime.now().isoformat()
+    with _lock:
+        with _get_conn() as conn:
+            cur = conn.execute("""
+                UPDATE trades
+                SET status = 'CLOSED',
+                    exit_price = COALESCE(exit_price, entry_price),
+                    pnl = COALESCE(pnl, 0.0),
+                    exit_time = COALESCE(exit_time, ?),
+                    exit_price_source = COALESCE(exit_price_source, 'stale_paper_recovery'),
+                    notes = CASE
+                        WHEN notes IS NULL OR notes = '' THEN 'STALE_PRIOR_DAY_RECOVERY'
+                        ELSE notes || '|STALE_PRIOR_DAY_RECOVERY'
+                    END
+                WHERE status = 'OPEN' AND date < ? AND UPPER(COALESCE(trading_mode, 'PAPER')) = 'PAPER'
+            """, (now, today))
+            cnt = cur.rowcount or 0
+    if cnt:
+        _update_positions_json()
+        logger.warning("Recovered %d stale prior-day PAPER OPEN position(s).", cnt)
+    return cnt
+
+
+def initialize_daily_capital(require_trading_day: bool = False):
+    """
+    Daily Capital Re-Anchoring:
+    Initializes capital_start before trading begins and supports true multi-day PAPER compounding.
+    """
+    now = datetime.now()
+    if require_trading_day:
+        from core.market_calendar import is_trading_day
+        if not is_trading_day(now.date()):
             return
 
-        capital_start = None
-        try:
-            if os.getenv("TRADING_MODE", "PAPER") == "PAPER":
-                # FX11-D: Read yesterday's capital_end for PAPER mode to allow compounding
-                prev = conn.execute("SELECT capital_end FROM daily_stats WHERE date < ? ORDER BY date DESC LIMIT 1", (today,)).fetchone()
-                if prev and prev["capital_end"] is not None:
-                    capital_start = float(prev["capital_end"])
-                    logger.info("Re-anchored PAPER capital to previous closing equity: ₹%.2f", capital_start)
-                else:
+    today = now.strftime("%Y-%m-%d")
+    mode = os.getenv("TRADING_MODE", "PAPER").strip().upper()
+    with _lock:
+        with _get_conn() as conn:
+            row = conn.execute("SELECT capital_start FROM daily_stats WHERE date = ?", (today,)).fetchone()
+            if row and row["capital_start"] is not None:
+                return  # Already locked in
+
+            open_cnt = conn.execute(
+                "SELECT COUNT(*) FROM trades WHERE status = 'OPEN' AND quantity > 0"
+            ).fetchone()[0]
+            if open_cnt > 0:
+                logger.warning("Skipping capital_start initialization: positions are open.")
+                return
+
+            capital_start = None
+            try:
+                if mode == "PAPER":
                     from core.trading_settings import get as cfg
-                    capital_start = float(cfg("risk", "paper_capital", 10000))
-                    logger.info("Initialized PAPER capital from config: ₹%.2f", capital_start)
-            else:
-                # LIVE mode
-                # ── Off-Market Bypass for LIVE Mode ──
-                from core.market_calendar import is_trading_day
-                from datetime import time as dt_time
-                now = datetime.now()
-                t = now.time()
-                if not is_trading_day(now.date()) or not (dt_time(8, 45) <= t <= dt_time(15, 30)):
-                    # Outside market hours: skip broker API fetch to prevent stale errors/log spam
-                    return
+                    base_paper = float(cfg("risk", "paper_capital", 100000))
+                    compounding = bool(cfg("risk", "paper_compounding_enabled", True))
+                    if compounding:
+                        # Prefer true closing realized_equity (unaffected by intraday margin or NULL gaps)
+                        prev = conn.execute("""
+                            SELECT realized_equity, capital_end, capital_start
+                            FROM daily_stats
+                            WHERE date < ? AND (realized_equity IS NOT NULL OR capital_end IS NOT NULL)
+                            ORDER BY date DESC LIMIT 1
+                        """, (today,)).fetchone()
+                        if prev:
+                            if prev["realized_equity"] is not None:
+                                capital_start = float(prev["realized_equity"])
+                            elif prev["capital_end"] is not None:
+                                capital_start = float(prev["capital_end"])
+                            if capital_start is not None:
+                                logger.info("Re-anchored PAPER capital to previous closing equity: ₹%.2f", capital_start)
+                    if capital_start is None:
+                        capital_start = base_paper
+                        logger.info("Initialized PAPER capital from config: ₹%.2f", capital_start)
+                else:
+                    # LIVE mode
+                    from core.market_calendar import is_trading_day
+                    from datetime import time as dt_time
+                    t = now.time()
+                    if not is_trading_day(now.date()) or not (dt_time(8, 45) <= t <= dt_time(15, 30)):
+                        return
 
-                from core.order_executor import _get_available_capital, is_capital_fresh
-                avail = _get_available_capital(force_refresh=True)
-                # Bug2 FIX: never lock in capital_start from a stale/failed fetch —
-                # a bad reading here poisons the whole day's equity + position sizing.
-                if not is_capital_fresh() or avail <= 0:
-                    logger.warning(
-                        "Skipping LIVE capital_start init: broker capital not fresh "
-                        "(avail=₹%.2f). Will retry next cycle.", avail
-                    )
-                    return
-                gross = get_today_gross_pnl()
-                capital_start = avail - gross
-                logger.info("Initialized LIVE capital from broker API: ₹%.2f", capital_start)
+                    from core.order_executor import _get_available_capital, is_capital_fresh
+                    avail = _get_available_capital(force_refresh=True)
+                    if not is_capital_fresh() or avail <= 0:
+                        logger.warning(
+                            "Skipping LIVE capital_start init: broker capital not fresh "
+                            "(avail=₹%.2f). Will retry next cycle.", avail
+                        )
+                        return
+                    gross_row = conn.execute(
+                        "SELECT gross_pnl FROM daily_stats WHERE date = ?", (today,)
+                    ).fetchone()
+                    gross = safe_float(gross_row["gross_pnl"], 0.0) if gross_row else 0.0
+                    capital_start = avail - gross
+                    logger.info("Initialized LIVE capital from broker API: ₹%.2f", capital_start)
 
-            if capital_start is not None:
-                conn.execute("""
-                    INSERT INTO daily_stats (date, capital_start) VALUES (?, ?)
-                    ON CONFLICT(date) DO UPDATE SET capital_start = excluded.capital_start
-                """, (today, capital_start))
-        except Exception as e:
-            logger.critical("Failed to initialize capital_start. Left NULL. Err: %s", e)
+                if capital_start is not None:
+                    cap_end = capital_start if mode == "PAPER" else None
+                    real_eq = capital_start if mode == "PAPER" else None
+                    est_eq = capital_start if mode == "PAPER" else None
+                    conn.execute("""
+                        INSERT INTO daily_stats (
+                            date, capital_start, capital_end, realized_equity, estimated_total_equity
+                        ) VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(date) DO UPDATE SET
+                            capital_start = excluded.capital_start,
+                            capital_end = COALESCE(daily_stats.capital_end, excluded.capital_end),
+                            realized_equity = COALESCE(daily_stats.realized_equity, excluded.realized_equity),
+                            estimated_total_equity = COALESCE(daily_stats.estimated_total_equity, excluded.estimated_total_equity)
+                    """, (today, capital_start, cap_end, real_eq, est_eq))
+            except Exception as e:
+                logger.critical("Failed to initialize capital_start. Left NULL. Err: %s", e)
 
 
 def _sanitize_position(row: sqlite3.Row | dict) -> dict:
@@ -371,6 +471,11 @@ def entries_are_enabled() -> bool:
     return state.get("state") == "ACTIVE" and bool(state.get("entries_enabled"))
 
 
+def reset_daily_trading_session_state(reason: str = "NEW_TRADING_DAY_RESET") -> dict:
+    """Reset prior-day FLAT_LOCKED/HALTED locks so the new trading day starts ACTIVE."""
+    return set_trading_session_state("ACTIVE", reason)
+
+
 def save_open_position(trade_data: dict):
     now = datetime.now().isoformat()
     symbol = str(trade_data.get("symbol", "")).strip().upper()
@@ -386,66 +491,76 @@ def save_open_position(trade_data: dict):
     stop_loss = safe_float(trade_data.get("stop_loss"), 0.0)
     trailing_sl = safe_float(trade_data.get("trailing_sl", stop_loss), stop_loss)
     target_price = safe_float(trade_data.get("target_price"), 0.0)
+    entry_ws_candles = safe_int(trade_data.get("entry_ws_candles"), 0)
+    reconciliation_status = trade_data.get("reconciliation_status")
+    mode = os.getenv("TRADING_MODE", "PAPER").strip().upper() or "PAPER"
 
-    with _get_conn() as conn:
-        existing = conn.execute("""
-            SELECT id FROM trades
-            WHERE symbol = ? AND status = 'OPEN'
-            ORDER BY id DESC LIMIT 1
-        """, (symbol,)).fetchone()
+    with _lock:
+        with _get_conn() as conn:
+            existing = conn.execute("""
+                SELECT id FROM trades
+                WHERE symbol = ? AND status = 'OPEN'
+                ORDER BY id DESC LIMIT 1
+            """, (symbol,)).fetchone()
 
-        if existing:
-            conn.execute("""
-                UPDATE trades
-                SET trading_symbol = ?, quantity = ?, entry_price = ?,
-                    stop_loss = ?, trailing_sl = ?, target_price = ?,
-                    strategy = ?, confidence = ?, trading_mode = ?,
-                    kotak_order_id = ?, kotak_sl_order_id = ?, notes = ?
-                WHERE id = ?
-            """, (
-                trade_data.get("trading_symbol", symbol),
-                quantity,
-                entry_price,
-                stop_loss,
-                trailing_sl,
-                target_price,
-                trade_data.get("strategy", ""),
-                safe_int(trade_data.get("confidence"), 0),
-                os.getenv("TRADING_MODE", "PAPER"),
-                trade_data.get("order_id", ""),
-                trade_data.get("sl_order_id", ""),
-                trade_data.get("notes", ""),
-                existing["id"],
-            ))
-            trade_data["db_id"] = existing["id"]
-        else:
-            cursor = conn.execute("""
-                INSERT INTO trades (
-                    date, symbol, trading_symbol, action, quantity,
-                    entry_price, stop_loss, trailing_sl, target_price,
-                    status, strategy, confidence, trading_mode,
-                    kotak_order_id, kotak_sl_order_id, entry_time, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                datetime.now().strftime("%Y-%m-%d"),
-                symbol,
-                trade_data.get("trading_symbol", symbol),
-                trade_data.get("action", "LONG"),
-                quantity,
-                entry_price,
-                stop_loss,
-                trailing_sl,
-                target_price,
-                "OPEN",
-                trade_data.get("strategy", ""),
-                safe_int(trade_data.get("confidence"), 0),
-                os.getenv("TRADING_MODE", "PAPER"),
-                trade_data.get("order_id", ""),
-                trade_data.get("sl_order_id", ""),
-                now,
-                trade_data.get("notes", ""),
-            ))
-            trade_data["db_id"] = cursor.lastrowid
+            if existing:
+                conn.execute("""
+                    UPDATE trades
+                    SET trading_symbol = ?, quantity = ?, entry_price = ?,
+                        stop_loss = ?, trailing_sl = ?, target_price = ?,
+                        strategy = ?, confidence = ?, trading_mode = ?,
+                        kotak_order_id = ?, kotak_sl_order_id = ?, notes = ?,
+                        entry_ws_candles = ?, reconciliation_status = ?
+                    WHERE id = ?
+                """, (
+                    trade_data.get("trading_symbol", symbol),
+                    quantity,
+                    entry_price,
+                    stop_loss,
+                    trailing_sl,
+                    target_price,
+                    trade_data.get("strategy", ""),
+                    safe_int(trade_data.get("confidence"), 0),
+                    mode,
+                    trade_data.get("order_id", ""),
+                    trade_data.get("sl_order_id", ""),
+                    trade_data.get("notes", ""),
+                    entry_ws_candles,
+                    reconciliation_status,
+                    existing["id"],
+                ))
+                trade_data["db_id"] = existing["id"]
+            else:
+                cursor = conn.execute("""
+                    INSERT INTO trades (
+                        date, symbol, trading_symbol, action, quantity,
+                        entry_price, stop_loss, trailing_sl, target_price,
+                        status, strategy, confidence, trading_mode,
+                        kotak_order_id, kotak_sl_order_id, entry_time, notes,
+                        entry_ws_candles, reconciliation_status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    datetime.now().strftime("%Y-%m-%d"),
+                    symbol,
+                    trade_data.get("trading_symbol", symbol),
+                    trade_data.get("action", "LONG"),
+                    quantity,
+                    entry_price,
+                    stop_loss,
+                    trailing_sl,
+                    target_price,
+                    "OPEN",
+                    trade_data.get("strategy", ""),
+                    safe_int(trade_data.get("confidence"), 0),
+                    mode,
+                    trade_data.get("order_id", ""),
+                    trade_data.get("sl_order_id", ""),
+                    now,
+                    trade_data.get("notes", ""),
+                    entry_ws_candles,
+                    reconciliation_status,
+                ))
+                trade_data["db_id"] = cursor.lastrowid
 
     _update_positions_json()
     logger.info("Position saved: %s x%s | Target: %s | SL: %s", symbol, quantity, target_price, stop_loss)
@@ -544,18 +659,24 @@ def mark_position_reconciliation_pending(
     return (cursor.rowcount or 0) > 0
 
 
-def calculate_transaction_costs(entry_price: float, exit_price: float, quantity: int) -> float:
+def calculate_transaction_costs(
+    entry_price: float,
+    exit_price: float,
+    quantity: int,
+    direction: str = "LONG",
+) -> float:
     """
     Accurate Indian Equity Intraday Transaction Costs (Kotak API / Zero Brokerage).
     Breakdown:
-      - STT:        0.025% on sell side only
+      - STT:        0.025% on sell side only (exit for LONG, entry for SHORT)
       - NSE Txn:    0.00297% on total turnover
       - SEBI:       0.0001% on total turnover
       - GST:        18% on (NSE Txn + SEBI)
-      - Stamp Duty: 0.003% on buy side only
+      - Stamp Duty: 0.003% on buy side only (entry for LONG, exit for SHORT)
     """
-    buy_val  = entry_price * quantity
-    sell_val = exit_price  * quantity
+    is_short = str(direction or "LONG").strip().upper() == "SHORT"
+    buy_val  = (exit_price if is_short else entry_price) * quantity
+    sell_val = (entry_price if is_short else exit_price) * quantity
     turnover = buy_val + sell_val
 
     stt      = sell_val  * 0.00025    # STT: sell side only
@@ -580,45 +701,47 @@ def close_position(
     if not symbol:
         return False
 
-    with _get_conn() as conn:
-        row = conn.execute("""
-            SELECT * FROM trades
-            WHERE symbol = ? AND status = 'OPEN'
-            ORDER BY id DESC LIMIT 1
-        """, (symbol,)).fetchone()
+    with _lock:
+        with _get_conn() as conn:
+            row = conn.execute("""
+                SELECT * FROM trades
+                WHERE symbol = ? AND status = 'OPEN'
+                ORDER BY id DESC LIMIT 1
+            """, (symbol,)).fetchone()
 
-        if not row:
-            logger.warning("No open position for %s", symbol)
-            return False
+            if not row:
+                logger.warning("No open position for %s", symbol)
+                return False
 
-        entry_price = safe_float(row["entry_price"], 0.0)
-        quantity = safe_int(row["quantity"], 0)
-        direction = row["action"] if "action" in row.keys() else "LONG"
-        
-        gross_pnl = (exit_price - entry_price) * quantity if direction == "LONG" else (entry_price - exit_price) * quantity
-        txn_costs = calculate_transaction_costs(entry_price, exit_price, quantity)
-        pnl = gross_pnl - txn_costs
-        
-        logger.info(f"FX12 Txn Costs applied for {symbol}: Gross=₹{gross_pnl:.2f}, Costs=₹{txn_costs:.2f}, Net=₹{pnl:.2f}")
+            row_dict = dict(row)
+            entry_price = safe_float(row_dict.get("entry_price"), 0.0)
+            quantity = safe_int(row_dict.get("quantity"), 0)
+            direction = str(row_dict.get("action") or "LONG").strip().upper()
+            
+            gross_pnl = (exit_price - entry_price) * quantity if direction == "LONG" else (entry_price - exit_price) * quantity
+            txn_costs = calculate_transaction_costs(entry_price, exit_price, quantity, direction=direction)
+            pnl = gross_pnl - txn_costs
+            
+            logger.info(f"FX12 Txn Costs applied for {symbol}: Gross=₹{gross_pnl:.2f}, Costs=₹{txn_costs:.2f}, Net=₹{pnl:.2f}")
 
-        status = "CLOSED"
-        conn.execute("""
-            UPDATE trades
-            SET exit_price = ?, pnl = ?, status = ?,
-                exit_time = ?, notes = ?,
-                exit_price_source = ?,
-                reconciliation_status = ?
-            WHERE id = ?
-        """, (
-            exit_price,
-            pnl,
-            status,
-            now,
-            reason,
-            exit_price_source,
-            reconciliation_status,
-            row["id"],
-        ))
+            status = "CLOSED"
+            conn.execute("""
+                UPDATE trades
+                SET exit_price = ?, pnl = ?, status = ?,
+                    exit_time = ?, notes = ?,
+                    exit_price_source = ?,
+                    reconciliation_status = ?
+                WHERE id = ?
+            """, (
+                exit_price,
+                pnl,
+                status,
+                now,
+                reason,
+                exit_price_source,
+                reconciliation_status,
+                row_dict["id"],
+            ))
 
     _update_positions_json()
     _update_daily_stats()
@@ -648,58 +771,72 @@ def partial_close_position(
     if not symbol or exit_qty <= 0:
         return False
 
-    with _get_conn() as conn:
-        row = conn.execute("""
-            SELECT * FROM trades
-            WHERE symbol = ? AND status = 'OPEN'
-            ORDER BY id DESC LIMIT 1
-        """, (symbol,)).fetchone()
+    with _lock:
+        with _get_conn() as conn:
+            row = conn.execute("""
+                SELECT * FROM trades
+                WHERE symbol = ? AND status = 'OPEN'
+                ORDER BY id DESC LIMIT 1
+            """, (symbol,)).fetchone()
 
-        if not row:
-            logger.warning("No open position for %s", symbol)
-            return False
+            if not row:
+                logger.warning("No open position for %s", symbol)
+                return False
 
-        entry_price = safe_float(row["entry_price"], 0.0)
-        current_qty = safe_int(row["quantity"], 0)
-        
-        if exit_qty >= current_qty:
-            logger.warning("partial_close_position called with exit_qty >= current_qty. Deferring to full close.")
-            return close_position(symbol, exit_price, reason, exit_price_source, reconciliation_status)
+            row_dict = dict(row)
+            entry_price = safe_float(row_dict.get("entry_price"), 0.0)
+            current_qty = safe_int(row_dict.get("quantity"), 0)
             
-        remaining_qty = current_qty - exit_qty
-        direction = row["action"] if "action" in row.keys() else "LONG"
-        
-        gross_pnl = (exit_price - entry_price) * exit_qty if direction == "LONG" else (entry_price - exit_price) * exit_qty
-        txn_costs = calculate_transaction_costs(entry_price, exit_price, exit_qty)
-        pnl = gross_pnl - txn_costs
-        
-        logger.info(f"FX12 Txn Costs applied for {symbol} (Partial): Gross=₹{gross_pnl:.2f}, Costs=₹{txn_costs:.2f}, Net=₹{pnl:.2f}")
+            if exit_qty >= current_qty:
+                logger.warning("partial_close_position called with exit_qty >= current_qty. Deferring to full close.")
+                # Close outside inner connection context by committing/closing first
+                defer_full = True
+            else:
+                defer_full = False
 
-        # Reduce existing open row
-        conn.execute("""
-            UPDATE trades
-            SET quantity = ?
-            WHERE id = ?
-        """, (remaining_qty, row["id"]))
-        
-        # Insert closed row for the partial exit
-        conn.execute("""
-            INSERT INTO trades (
-                date, entry_time, symbol, status,
-                action, entry_price, quantity,
-                stop_loss, exit_price, pnl,
-                strategy,
-                exit_time, confidence, notes,
-                trading_symbol
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            row["date"], row.get("entry_time"), row["symbol"], "CLOSED",
-            direction, row["entry_price"], exit_qty,
-            row["stop_loss"], exit_price, pnl,
-            row["strategy"],
-            now, row["confidence"], (str(row["notes"] or "") + f" | {reason}").strip(" | "),
-            row.get("trading_symbol")
-        ))
+            if not defer_full:
+                remaining_qty = current_qty - exit_qty
+                direction = str(row_dict.get("action") or "LONG").strip().upper()
+                
+                gross_pnl = (exit_price - entry_price) * exit_qty if direction == "LONG" else (entry_price - exit_price) * exit_qty
+                txn_costs = calculate_transaction_costs(entry_price, exit_price, exit_qty, direction=direction)
+                pnl = gross_pnl - txn_costs
+                
+                logger.info(f"FX12 Txn Costs applied for {symbol} (Partial): Gross=₹{gross_pnl:.2f}, Costs=₹{txn_costs:.2f}, Net=₹{pnl:.2f}")
+
+                # Reduce existing open row
+                conn.execute("""
+                    UPDATE trades
+                    SET quantity = ?
+                    WHERE id = ?
+                """, (remaining_qty, row_dict["id"]))
+                
+                # Insert closed row for the partial exit (dict conversion avoids sqlite3.Row.get AttributeError)
+                conn.execute("""
+                    INSERT INTO trades (
+                        date, entry_time, symbol, status,
+                        action, entry_price, quantity,
+                        stop_loss, exit_price, pnl,
+                        strategy,
+                        exit_time, confidence, notes,
+                        trading_symbol, trading_mode, exit_price_source,
+                        reconciliation_status, entry_ws_candles
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    row_dict["date"], row_dict.get("entry_time"), row_dict["symbol"], "CLOSED",
+                    direction, row_dict["entry_price"], exit_qty,
+                    row_dict["stop_loss"], exit_price, pnl,
+                    row_dict.get("strategy"),
+                    now, row_dict.get("confidence"), (str(row_dict.get("notes") or "") + f" | {reason}").strip(" | "),
+                    row_dict.get("trading_symbol") or row_dict["symbol"],
+                    row_dict.get("trading_mode"),
+                    exit_price_source,
+                    reconciliation_status,
+                    safe_int(row_dict.get("entry_ws_candles"), 0),
+                ))
+
+        if defer_full:
+            return close_position(symbol, exit_price, reason, exit_price_source, reconciliation_status)
 
     _update_positions_json()
     _update_daily_stats()
@@ -813,78 +950,107 @@ def _update_positions_json():
 def _update_daily_stats():
     try:
         today = datetime.now().strftime("%Y-%m-%d")
-        with _get_conn() as conn:
-            # F030: Include reconciliation close statuses in daily PnL
-            rows = conn.execute("""
-                SELECT pnl, status FROM trades
-                WHERE date = ? AND status IN (
-                    'CLOSED', 'STOPPED',
-                    'BROKER_RECONCILED_CLOSED', 'SL_PLACEMENT_FAILED'
-                )
-            """, (today,)).fetchall()
-
-            total = len(rows)
-            winners = sum(1 for row in rows if safe_float(row["pnl"], 0.0) > 0)
-            losers = total - winners
-            gross = sum(safe_float(row["pnl"], 0.0) for row in rows)
-
-            existing = conn.execute(
-                "SELECT capital_start, capital_end FROM daily_stats WHERE date = ?",
-                (today,),
-            ).fetchone()
-
-            capital_start = existing["capital_start"] if existing else None
-            
-            # Retry initialization if we are now flat and it is still NULL
-            if capital_start is None:
+        mode = os.getenv("TRADING_MODE", "PAPER").strip().upper() or "PAPER"
+        with _lock:
+            # Ensure today's capital_start is initialized before computing closing stats
+            with _get_conn() as conn:
+                existing_pre = conn.execute(
+                    "SELECT capital_start FROM daily_stats WHERE date = ?",
+                    (today,),
+                ).fetchone()
+            if not existing_pre or existing_pre["capital_start"] is None:
                 initialize_daily_capital()
-                existing = conn.execute("SELECT capital_start, capital_end FROM daily_stats WHERE date = ?", (today,)).fetchone()
-                capital_start = existing["capital_start"] if existing else None
 
-            # F017: Make capital_end fetch resilient — use last known value on failure
-            capital_end = None
-            try:
-                from core.order_executor import _get_available_capital
-                capital_end = _get_available_capital()
-            except Exception as cap_exc:
-                logger.warning(
-                    "Capital fetch failed for daily stats, using fallback: %s",
-                    cap_exc,
-                )
-                # Fallback: last known capital_end, or capital_start
-                if existing and existing["capital_end"]:
-                    capital_end = existing["capital_end"]
+            with _get_conn() as conn:
+                # F030: Include reconciliation close statuses in daily PnL
+                rows = conn.execute("""
+                    SELECT pnl, status, notes FROM trades
+                    WHERE date = ? AND status IN (
+                        'CLOSED', 'STOPPED',
+                        'BROKER_RECONCILED_CLOSED', 'SL_PLACEMENT_FAILED'
+                    )
+                """, (today,)).fetchall()
+
+                total = len(rows)
+                winners = sum(1 for row in rows if safe_float(row["pnl"], 0.0) > 0)
+                losers = total - winners
+                gross = sum(safe_float(row["pnl"], 0.0) for row in rows)
+
+                existing = conn.execute(
+                    "SELECT capital_start, capital_end FROM daily_stats WHERE date = ?",
+                    (today,),
+                ).fetchone()
+
+                capital_start = safe_float(existing["capital_start"], None) if (existing and existing["capital_start"] is not None) else None
+                realized_equity = (capital_start + gross) if capital_start is not None else None
+
+                # Compute unrealized PnL directly inside transaction (respecting LONG/SHORT side)
+                unrealized_pnl = 0.0
+                margin_blocked = 0.0
+                try:
+                    from core.data_fetcher import get_latest_tick
+                    from core.trading_settings import get as cfg
+                    allow_margin = bool(cfg("risk", "allow_margin", False))
+                    leverage = max(1.0, safe_float(cfg("risk", "margin_leverage", 1.0), 1.0)) if allow_margin else 1.0
+                    open_rows = conn.execute(
+                        "SELECT symbol, action, quantity, entry_price FROM trades WHERE status = 'OPEN' AND quantity > 0"
+                    ).fetchall()
+                    for op in open_rows:
+                        op_sym = str(op["symbol"] or "").strip().upper()
+                        op_qty = safe_int(op["quantity"], 0)
+                        op_ep = safe_float(op["entry_price"], 0.0)
+                        op_act = str(op["action"] or "LONG").strip().upper()
+                        margin_blocked += (op_qty * op_ep) / leverage
+                        tick = get_latest_tick(op_sym)
+                        cur_px = safe_float(tick.get("ltp") if tick else None, op_ep)
+                        if cur_px <= 0:
+                            cur_px = op_ep
+                        if op_act == "SHORT":
+                            unrealized_pnl += (op_ep - cur_px) * op_qty
+                        else:
+                            unrealized_pnl += (cur_px - op_ep) * op_qty
+                except Exception as e:
+                    logger.warning("Failed to compute unrealized_pnl for daily_stats: %s", e)
+
+                if mode == "PAPER":
+                    # PAPER capital_end ALWAYS tracks true realized equity so Day N+1 compounds
+                    # accurately with zero 1-trade lag and zero contamination from margin_blocked.
+                    capital_end = realized_equity
+                    broker_buying_power = max(0.0, (realized_equity - margin_blocked)) if realized_equity is not None else None
                 else:
-                    capital_end = capital_start
+                    capital_end = None
+                    try:
+                        from core.order_executor import _get_available_capital
+                        capital_end = _get_available_capital()
+                    except Exception as cap_exc:
+                        logger.warning(
+                            "Capital fetch failed for daily stats, using fallback: %s",
+                            cap_exc,
+                        )
+                        if existing and existing["capital_end"]:
+                            capital_end = existing["capital_end"]
+                        else:
+                            capital_end = realized_equity if realized_equity is not None else capital_start
+                    broker_buying_power = capital_end
 
-            # FX05: Explicit Reporting Fields
-            broker_buying_power = capital_end
-            realized_equity = (capital_start + gross) if capital_start is not None else None
-            unrealized_pnl = 0.0
-            try:
-                from core.order_executor import get_margin_status
-                ms = get_margin_status()
-                unrealized_pnl = float(ms.get("unrealized_pnl", 0.0))
-            except Exception as e:
-                logger.warning("Failed to fetch unrealized_pnl for daily_stats: %s", e)
-            
-            estimated_total_equity = (realized_equity + unrealized_pnl) if realized_equity is not None else None
+                estimated_total_equity = (realized_equity + unrealized_pnl) if realized_equity is not None else None
 
-            conn.execute("""
-                INSERT INTO daily_stats
-                (date, total_trades, winning_trades, losing_trades, gross_pnl, capital_start, capital_end, broker_buying_power, realized_equity, unrealized_pnl, estimated_total_equity)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(date) DO UPDATE SET
-                    total_trades   = excluded.total_trades,
-                    winning_trades = excluded.winning_trades,
-                    losing_trades  = excluded.losing_trades,
-                    gross_pnl      = excluded.gross_pnl,
-                    capital_end    = excluded.capital_end,
-                    broker_buying_power = excluded.broker_buying_power,
-                    realized_equity = excluded.realized_equity,
-                    unrealized_pnl = excluded.unrealized_pnl,
-                    estimated_total_equity = excluded.estimated_total_equity
-            """, (today, total, winners, losers, gross, capital_start, capital_end, broker_buying_power, realized_equity, unrealized_pnl, estimated_total_equity))
+                conn.execute("""
+                    INSERT INTO daily_stats
+                    (date, total_trades, winning_trades, losing_trades, gross_pnl, capital_start, capital_end, broker_buying_power, realized_equity, unrealized_pnl, estimated_total_equity)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(date) DO UPDATE SET
+                        total_trades   = excluded.total_trades,
+                        winning_trades = excluded.winning_trades,
+                        losing_trades  = excluded.losing_trades,
+                        gross_pnl      = excluded.gross_pnl,
+                        capital_start  = COALESCE(daily_stats.capital_start, excluded.capital_start),
+                        capital_end    = excluded.capital_end,
+                        broker_buying_power = excluded.broker_buying_power,
+                        realized_equity = excluded.realized_equity,
+                        unrealized_pnl = excluded.unrealized_pnl,
+                        estimated_total_equity = excluded.estimated_total_equity
+                """, (today, total, winners, losers, gross, capital_start, capital_end, broker_buying_power, realized_equity, unrealized_pnl, estimated_total_equity))
     except Exception as exc:
         logger.error("Daily stats update failed: %s", exc, exc_info=True)
 
@@ -930,13 +1096,16 @@ def has_completed_trade_today(symbol: str) -> bool:
 
 
 def get_recent_trades(days: int = 7) -> list[dict]:
+    safe_days = max(1, safe_int(days, 7))
+    cutoff = (datetime.now() - timedelta(days=safe_days - 1)).strftime("%Y-%m-%d")
     try:
         with _get_conn() as conn:
             rows = conn.execute("""
                 SELECT * FROM trades
-                WHERE status IN ('CLOSED', 'STOPPED', 'BROKER_RECONCILED_CLOSED', 'SL_PLACEMENT_FAILED')
+                WHERE date >= ?
+                  AND status IN ('CLOSED', 'STOPPED', 'BROKER_RECONCILED_CLOSED', 'SL_PLACEMENT_FAILED')
                 ORDER BY id DESC LIMIT ?
-            """, (safe_int(days, 7) * 10,)).fetchall()
+            """, (cutoff, safe_days * 20)).fetchall()
             return [dict(row) for row in rows]
     except sqlite3.DatabaseError as exc:
         logger.error("Recent trades read failed: %s", exc)
@@ -1063,19 +1232,23 @@ def validate_briefing(briefing: dict | None) -> tuple[bool, str]:
             
             # Only alert on trading days (not weekends or NSE holidays)
             if is_trading_day(date.today()) and age_hours > 24:
+                global _last_stale_briefing_alert_ts
+                import time as _t
                 logger.warning(
                     '[BRIEFING] STALE: Generated %.1f hours ago (%s). '
                     'Screener may have failed to run today.',
                     age_hours, generated_at,
                 )
-                try:
-                    from core.alerts import alert_critical
-                    alert_critical(
-                        f'Session briefing is {age_hours:.0f} hours old. '
-                        f'Morning screener may have failed. Trading on stale data.'
-                    )
-                except Exception:
-                    pass
+                if _t.time() - _last_stale_briefing_alert_ts >= 3600:
+                    _last_stale_briefing_alert_ts = _t.time()
+                    try:
+                        from core.alerts import alert_critical
+                        alert_critical(
+                            f'Session briefing is {age_hours:.0f} hours old. '
+                            f'Morning screener may have failed. Trading on stale data.'
+                        )
+                    except Exception:
+                        pass
                 briefing.setdefault('_stale_warning', True)
             elif not is_trading_day(date.today()) and age_hours > 24:
                 # Silently flag on weekends/holidays — screener doesn't run anyway

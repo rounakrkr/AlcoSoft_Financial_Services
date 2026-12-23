@@ -12,6 +12,16 @@ const fmt = (v) => {
   return Number.isFinite(n) ? '₹' + n.toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '—';
 };
 
+function escapeHtml(val) {
+  if (val === null || val === undefined) return '';
+  return String(val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function pnlClass(v) {
   if (!v) return 'neutral';
   return parseFloat(v) >= 0 ? 'win' : 'loss';
@@ -117,15 +127,20 @@ async function fetchAndRender() {
       if ((data.positions || []).length === 0) {
         posBody.innerHTML = '<tr><td colspan="6" class="empty">😴 No open positions right now</td></tr>';
       } else {
-        posBody.innerHTML = data.positions.map((p) => `
+        posBody.innerHTML = data.positions.map((p) => {
+          const sym = escapeHtml(p.symbol);
+          const sideTag = p.action ? ` <span class="badge" style="font-size:10px">${escapeHtml(p.action)}</span>` : '';
+          const strat = escapeHtml(p.strategy || '—');
+          return `
           <tr>
-            <td><strong>🏷️ ${p.symbol}</strong></td>
-            <td class="mono col-qty">${p.quantity}</td>
+            <td><strong>🏷️ ${sym}</strong>${sideTag}</td>
+            <td class="mono col-qty">${escapeHtml(p.quantity)}</td>
             <td class="mono col-num">${fmt(p.entry_price)}</td>
             <td class="mono col-num loss">${fmt(p.stop_loss)}</td>
-            <td class="cell-strategy" title="${p.strategy || ''}">${p.strategy || '—'}</td>
+            <td class="cell-strategy" title="${escapeHtml(p.strategy || '')}">${strat}</td>
             <td class="col-time" style="color:var(--text2)">${timeStr(p.entry_time)}</td>
-          </tr>`).join('');
+          </tr>`;
+        }).join('');
       }
     }
 
@@ -145,14 +160,14 @@ async function fetchAndRender() {
         blist.innerHTML = allStocks.map((s) => `
           <div class="stock-pill">
             <div>
-              <div class="stock-name">📌 ${s.ticker}</div>
-              <div class="stock-conf">${s.reason || ''}</div>
+              <div class="stock-name">📌 ${escapeHtml(s.ticker)}</div>
+              <div class="stock-conf">${escapeHtml(s.reason || '')}</div>
             </div>
             <div style="text-align:right">
               <div class="${s.direction === 'BUY_ONLY' ? 'direction-buy' : s.direction === 'WATCH' ? 'neutral' : 'direction-avoid'}">
                 ${s.direction === 'BUY_ONLY' ? '🟢 BUY' : s.direction === 'WATCH' ? '👀 MATH' : '🔴 AVOID'}
               </div>
-              ${s.confidence > 0 ? `<div class="stock-conf" style="margin-top:3px">🎯 ${s.confidence}%</div>` : ''}
+              ${s.confidence > 0 ? `<div class="stock-conf" style="margin-top:3px">🎯 ${escapeHtml(s.confidence)}%</div>` : ''}
             </div>
           </div>`).join('');
       }
@@ -166,8 +181,8 @@ async function fetchAndRender() {
         trBody.innerHTML = data.trades.map((t) => {
           const pnlVal = parseFloat(t.pnl || 0);
           const exitSet = exitSetName(t.notes || '');
-          const strategyTitle = exitSet ? `${t.strategy || ''} | Exit: ${exitSet}` : (t.strategy || '');
-          const strategyHtml = `${t.strategy || '—'}${exitSet ? `<div class="strategy-sub">Exit: ${exitSet}</div>` : ''}`;
+          const strategyTitle = escapeHtml(exitSet ? `${t.strategy || ''} | Exit: ${exitSet}` : (t.strategy || ''));
+          const strategyHtml = `${escapeHtml(t.strategy || '—')}${exitSet ? `<div class="strategy-sub">Exit: ${escapeHtml(exitSet)}</div>` : ''}`;
           const emoji = t.status === 'CLOSED' ? '✅' : t.status === 'STOPPED' ? '🛑' : '🟡';
           const st = (t.status || '').toUpperCase();
           const statusCls =
@@ -177,7 +192,7 @@ async function fetchAndRender() {
             ? (pnlVal >= 0 ? '+' : '') + '₹' + pnlVal.toFixed(2)
             : '—';
           return `<tr>
-            <td><strong>${emoji} ${t.symbol}</strong></td>
+            <td><strong>${emoji} ${escapeHtml(t.symbol)}</strong></td>
             <td class="mono col-num">${fmt(t.entry_price)}</td>
             <td class="mono col-num">${t.exit_price ? fmt(t.exit_price) : '—'}</td>
             <td class="mono col-pnl ${pnlClass(t.pnl)}">${pnlText}</td>
@@ -212,12 +227,13 @@ async function fetchAndRender() {
     }
 
     const ref = data.reflection || {};
+    const refSummaryTxt = ref.one_line_summary || ref.summary || ref.cognition_summary;
     const refEmpty = document.getElementById('reflection-empty');
     const refContent = document.getElementById('reflection-content');
-    if (ref.one_line_summary && refEmpty && refContent) {
+    if (refSummaryTxt && refEmpty && refContent) {
       refEmpty.style.display = 'none';
       refContent.style.display = 'block';
-      document.getElementById('ref-summary').textContent = ref.one_line_summary || '—';
+      document.getElementById('ref-summary').textContent = refSummaryTxt || '—';
       document.getElementById('ref-worked').textContent = ref.what_worked || '—';
       document.getElementById('ref-failed').textContent = ref.what_failed || '—';
       const gradeEl = document.getElementById('ref-grade');
@@ -226,8 +242,8 @@ async function fetchAndRender() {
         ref.overall_grade === 'A' ? 'grade-a' :
         ref.overall_grade === 'B' ? 'grade-b' :
         ref.overall_grade === 'C' ? 'grade-c' : 'grade-d';
-      const adj = ref.tomorrow_adjustments || [];
-      document.getElementById('ref-adjustments').innerHTML = adj.map((a) => `🔧 ${a}`).join('<br>');
+      const adj = ref.tomorrow_adjustments || ref.next_day_watch_themes || [];
+      document.getElementById('ref-adjustments').innerHTML = adj.map((a) => `🔧 ${escapeHtml(a)}`).join('<br>');
     }
 
     if (typeof renderCharts === 'function' && data.charts) {
@@ -404,7 +420,8 @@ async function fetchAdaptiveData() {
     }
 
     const reflection = data.reflection || {};
-    if (reflection.one_line_summary) {
+    const refSummaryTxt = reflection.one_line_summary || reflection.summary || reflection.cognition_summary;
+    if (refSummaryTxt) {
       const refEmpty = document.getElementById('reflection-empty');
       const refContent = document.getElementById('reflection-content');
       if (refEmpty && refContent) {
@@ -412,7 +429,7 @@ async function fetchAdaptiveData() {
         refContent.style.display = 'block';
       }
       const refSummary = document.getElementById('ref-summary');
-      if (refSummary) refSummary.textContent = reflection.one_line_summary || '—';
+      if (refSummary) refSummary.textContent = refSummaryTxt || '—';
       const refWorked = document.getElementById('ref-worked');
       if (refWorked) refWorked.textContent = reflection.what_worked || '—';
       const refFailed = document.getElementById('ref-failed');
@@ -424,8 +441,8 @@ async function fetchAdaptiveData() {
       }
       const adjEl = document.getElementById('ref-adjustments');
       if (adjEl) {
-        const adjustments = reflection.tomorrow_adjustments || [];
-        adjEl.innerHTML = adjustments.length ? adjustments.map((a) => `🔧 ${a}`).join('<br>') : '—';
+        const adjustments = reflection.tomorrow_adjustments || reflection.next_day_watch_themes || [];
+        adjEl.innerHTML = adjustments.length ? adjustments.map((a) => `🔧 ${escapeHtml(a)}`).join('<br>') : '—';
       }
     }
   } catch (e) {

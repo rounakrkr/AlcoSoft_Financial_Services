@@ -13,16 +13,17 @@ from datetime import datetime, timedelta
 # The dashboard runs as a SEPARATE process and also compares naive datetime.now()
 # against IST market times. Force IST here too so it stays consistent with the
 # engine regardless of host timezone (e.g. a UTC container).
-import time as _time
+import time
 os.environ["TZ"] = "Asia/Kolkata"
 try:
-    _time.tzset()
+    time.tzset()
 except AttributeError:
     pass  # Windows has no tzset(); TZ env is applied best-effort
 
 from flask import Flask, render_template, jsonify, request, redirect, url_for, flash
 from flask_login import LoginManager, login_user, logout_user, login_required, current_user
 from flask_wtf.csrf import CSRFProtect
+from werkzeug.middleware.proxy_fix import ProxyFix
 from dotenv import load_dotenv
 
 # Project root on path (core.trading_settings)
@@ -37,6 +38,7 @@ from core.auth_manager import (
     load_user_from_request,
     authenticate_user,
     admin_required,
+    initialize_auth_db,
     log_auth_event
 )
 
@@ -63,6 +65,7 @@ app = Flask(
     static_folder="static",
     static_url_path="/static",
 )
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config['TEMPLATES_AUTO_RELOAD'] = True
 app.jinja_env.auto_reload = True
 
@@ -121,10 +124,12 @@ def require_login():
 @app.errorhandler(Exception)
 def handle_api_error(error):
     """Catch unhandled exceptions and return JSON for all requests."""
-    import traceback
-    
+    from werkzeug.exceptions import HTTPException
+    if isinstance(error, HTTPException):
+        return error
+
     app.logger.exception(f"Unhandled error: {error}")
-    
+
     # Return JSON for all error responses (error.html template does not exist)
     return jsonify({
         "ok": False,
@@ -137,8 +142,9 @@ def favicon():
     """Return empty response for favicon requests to suppress 404 errors."""
     return '', 204
 
-# Initialize database schema on startup
+# Initialize database & auth schema on startup
 initialize_db()
+initialize_auth_db()
 
 DB_PATH         = os.path.join(_ROOT, "data", "alcosoft.db")
 REFLECTION_DB_PATH = os.path.join(_ROOT, "data", "reflection.db")
@@ -346,7 +352,7 @@ def api_status():
     }
 
     positions = _db_query("""
-        SELECT symbol, entry_price, stop_loss, trailing_sl,
+        SELECT symbol, action, entry_price, stop_loss, trailing_sl,
                target_price, quantity, strategy, confidence,
                kotak_sl_order_id, entry_time, trading_mode
         FROM trades WHERE status = 'OPEN' AND quantity > 0
@@ -401,26 +407,46 @@ def api_status():
     winners = stats.get("winning_trades", 0)
     win_pct = round((winners / total * 100) if total > 0 else 0)
 
-    try:
-        from core.order_executor import get_capital_snapshot
-        capital_snapshot = get_capital_snapshot()
-    except Exception as exc:
-        app.logger.warning("Capital snapshot unavailable: %s", exc, exc_info=True)
-        fallback_capital = float(cfg("risk", "paper_capital", 10000))
-        capital_snapshot = {
-            "mode": os.getenv("TRADING_MODE", "PAPER"),
-            "starting_capital": fallback_capital,
-            "account_equity": None,
-            "gross_exposure": None,
-            "margin_blocked": None,
-            "free_margin": None,
-            "remaining_buying_power": None,
-            "margin_utilization": None,
-            "closed_pnl": stats.get("gross_pnl", 0.0),
-            "unrealized_pnl": None,
-            "margin_enabled": False,
-            "margin_leverage": 1.0,
-        }
+    runtime_status = safe_read_json(
+        os.path.join(_ROOT, "data", "runtime_status.json"),
+        {},
+        expected_type=dict,
+        label="runtime status",
+        log=app.logger,
+    )
+    runtime_cap = (runtime_status.get("capital") or {}) if (time.time() - float(runtime_status.get("ts") or 0) < 120) else None
+    live_cap_file = safe_read_json(
+        os.path.join(_ROOT, "data", "live_capital.json"),
+        {},
+        expected_type=dict,
+        label="live capital",
+        log=app.logger,
+    )
+    if runtime_cap:
+        capital_snapshot = runtime_cap
+    elif os.getenv("TRADING_MODE", "PAPER").upper() == "LIVE" and live_cap_file.get("account_equity") is not None:
+        capital_snapshot = live_cap_file
+    else:
+        try:
+            from core.order_executor import get_capital_snapshot
+            capital_snapshot = get_capital_snapshot()
+        except Exception as exc:
+            app.logger.warning("Capital snapshot unavailable: %s", exc, exc_info=True)
+            fallback_capital = float(cfg("risk", "paper_capital", 100000))
+            capital_snapshot = {
+                "mode": os.getenv("TRADING_MODE", "PAPER"),
+                "starting_capital": fallback_capital,
+                "account_equity": None,
+                "gross_exposure": None,
+                "margin_blocked": None,
+                "free_margin": None,
+                "remaining_buying_power": None,
+                "margin_utilization": None,
+                "closed_pnl": stats.get("gross_pnl", 0.0),
+                "unrealized_pnl": None,
+                "margin_enabled": False,
+                "margin_leverage": 1.0,
+            }
 
     st = load_settings().get("strategy", {})
     trading_state = get_trading_session_state()

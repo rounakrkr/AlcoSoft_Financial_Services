@@ -74,15 +74,18 @@ def _clamp_multiplier(value: float, floor: float = MULTIPLIER_FLOOR, ceiling: fl
 
 
 def _symbol_sample_size(symbol: str) -> int:
+    conn = None
     try:
-        conn = sqlite3.connect(DB_PATH)
+        conn = sqlite3.connect(DB_PATH, timeout=10)
         cur = conn.execute("SELECT COUNT(*) FROM trade_records WHERE symbol = ?", (symbol,))
         count = cur.fetchone()[0]
-        conn.close()
         return safe_int(count, 0)
     except Exception as exc:
         logger.warning("Symbol sample lookup failed for %s: %s", symbol, exc)
         return 0
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 # ════════════════════════════════════════════════════════════
@@ -389,9 +392,14 @@ def _calculate_market_regime_multiplier() -> float:
 
 def apply_adaptive_config():
     """
-    Calculate adaptive multipliers and update trading_settings.json.
+    Calculate adaptive multipliers and update trading_settings.json (unless frozen).
     """
     try:
+        from core import trading_settings
+        if not bool(trading_settings.get("risk", "adaptive_mutations_enabled", False)):
+            logger.info("🔒 Adaptive config mutations frozen (adaptive_mutations_enabled=false) — skipping update.")
+            return False
+
         logger.info("🔧 Calculating adaptive configuration...")
         
         # Calculate multipliers

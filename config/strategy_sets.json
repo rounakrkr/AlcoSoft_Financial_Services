@@ -24,6 +24,7 @@
     },
     {
       "name": "BUY_STEADY_MOMENTUM_TREND",
+      "applicable_side": "LONG",
       "priority": 100,
       "base_confidence": 78,
       "confidence_weight": 1.1,
@@ -43,6 +44,7 @@
     },
     {
       "name": "BUY_STREAK_MOMENTUM_BREAKOUT",
+      "applicable_side": "LONG",
       "priority": 90,
       "base_confidence": 85,
       "confidence_weight": 1.1,
@@ -62,6 +64,7 @@
     },
     {
       "name": "SHORT_STREAK_MOMENTUM_BREAKDOWN",
+      "applicable_side": "SHORT",
       "priority": 90,
       "base_confidence": 85,
       "confidence_weight": 1.1,
@@ -85,6 +88,7 @@
     },
     {
       "name": "BUY_R7_VARIANT_D",
+      "applicable_side": "LONG",
       "priority": 80,
       "base_confidence": 87,
       "confidence_weight": 1.15,
@@ -106,6 +110,7 @@
   "sell_sets": [
     {
       "name": "SELL_R7_EMA50_DYN_EXIT",
+      "applicable_side": "LONG",
       "priority": 5,
       "base_confidence": 75,
       "confidence_weight": 1.0,
@@ -119,6 +124,7 @@
     },
     {
       "name": "SELL_EMA_MOMENTUM_LOSS",
+      "applicable_side": "LONG",
       "priority": 10,
       "base_confidence": 70,
       "confidence_weight": 1.0,
@@ -132,6 +138,7 @@
     },
     {
       "name": "SHORT_STREAK_MOMENTUM_RECOVERY",
+      "applicable_side": "SHORT",
       "priority": 10,
       "base_confidence": 70,
       "confidence_weight": 1.0,
@@ -145,6 +152,7 @@
     },
     {
       "name": "SHORT_SAVIOR_EXIT",
+      "applicable_side": "SHORT",
       "priority": 100,
       "base_confidence": 100,
       "confidence_weight": 1.0,

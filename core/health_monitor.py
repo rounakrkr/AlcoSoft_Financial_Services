@@ -58,15 +58,33 @@ class HealthCheck:
         return "\n".join(lines)
 
 
+def is_broker_window_open(now: datetime | None = None) -> bool:
+    """Return True on NSE trading days between 09:05 and 15:30 IST."""
+    from core.market_calendar import is_trading_day
+    current = now or datetime.now()
+    if not is_trading_day(current.date()):
+        return False
+    return dt_time(9, 5) <= current.time() <= dt_time(15, 30)
+
+
 def check_broker_connection() -> Tuple[bool, str]:
-    """Test Kotak Neo connection."""
+    """Test Kotak Neo connection strictly during market service hours (09:05–15:30)."""
+    if not is_broker_window_open():
+        return True, "Off-hours (broker check paused)"
     try:
-        from core.kotak_client import get_client, is_session_alive
-        
-        client = get_client()
+        from core.kotak_client import get_client, has_active_client, is_session_alive
+
+        mode = os.getenv("TRADING_MODE", "PAPER").upper()
+        if mode == "PAPER":
+            if has_active_client():
+                return True, "Feed client active (PAPER)"
+            get_client()
+            return True, "Feed client initialized (PAPER)"
+
+        get_client()
         if not is_session_alive():
             return False, "Session health check failed"
-        
+
         return True, "Connected"
     except Exception as e:
         return False, str(e)
@@ -108,13 +126,23 @@ def check_briefing() -> Tuple[bool, str]:
 
 
 def check_live_feed(strict: bool = False) -> Tuple[bool, str]:
-    """Verify market data is flowing."""
+    """Verify market data is flowing (paused off-hours, detects silent stalls via tick age)."""
     try:
-        from core.data_fetcher import get_all_symbols, has_enough_history, get_feed_stats
-        
+        from core.market_calendar import is_market_session_open
+        if not is_market_session_open():
+            return True, "Off-hours (feed paused)"
+
+        from core.data_fetcher import (
+            get_all_symbols,
+            has_enough_history,
+            get_feed_stats,
+            get_last_tick_age_seconds,
+        )
+
         stats = get_feed_stats()
         symbols = get_all_symbols() or stats.get("subscribed", [])
         tick_total = sum(stats.get("tick_counts", {}).values())
+        tick_age = get_last_tick_age_seconds()
 
         if not symbols:
             if strict:
@@ -123,6 +151,9 @@ def check_live_feed(strict: bool = False) -> Tuple[bool, str]:
 
         if strict and tick_total == 0:
             return False, f"Subscribed to {len(symbols)} symbols but no ticks yet"
+
+        if strict and tick_age is not None and tick_age > 120:
+            return False, f"Live feed STALLED (last tick {tick_age:.0f}s ago)"
 
         min_candles = int(cfg("market_data", "health_min_ws_candles", 4))
         ready_count = sum(
@@ -149,22 +180,25 @@ def check_live_feed(strict: bool = False) -> Tuple[bool, str]:
 
 
 def check_api_credentials() -> Tuple[bool, str]:
-    """Verify all API keys are configured."""
+    """Verify required API keys are configured."""
     required = {
-        "KOTAK_CONSUMER_KEY": "Kotak broker",
-        "KOTAK_MOBILE_NUMBER": "Kotak broker",
-        "KOTAK_UCC": "Kotak broker",
-        "KOTAK_MPIN": "Kotak broker",
-        "KOTAK_TOTP_SECRET": "Kotak broker",
-        "GEMINI_API_KEY": "Google Gemini (Fundamental)",
-        "GROQ_API_KEY": "Groq (Risk Manager)",
-        "OPENROUTER_KEY_1": "OpenRouter (Reflection)",
-        "OPENROUTER_KEY_2": "OpenRouter (Mediator)",
-        "OPENROUTER_KEY_3": "OpenRouter (Fundamental)",
-        "OPENROUTER_KEY_4": "OpenRouter (Technical/Standby)",
+        "KOTAK_CONSUMER_KEY": "Kotak broker (market feed)",
+        "KOTAK_MOBILE_NUMBER": "Kotak broker (market feed)",
+        "KOTAK_UCC": "Kotak broker (market feed)",
+        "KOTAK_MPIN": "Kotak broker (market feed)",
+        "KOTAK_TOTP_SECRET": "Kotak broker (market feed)",
     }
-    
-    missing = [k for k, v in required.items() if not os.getenv(k)]
+    if bool(cfg("scheduling", "cognition_agents_enabled", False)):
+        required.update({
+            "GEMINI_API_KEY": "Google Gemini",
+            "GROQ_API_KEY": "Groq",
+            "OPENROUTER_KEY_1": "OpenRouter (Reflection)",
+            "OPENROUTER_KEY_2": "OpenRouter (Mediator)",
+            "OPENROUTER_KEY_3": "OpenRouter (Fundamental)",
+            "OPENROUTER_KEY_4": "OpenRouter (Technical/Standby)",
+        })
+
+    missing = [k for k in required if not os.getenv(k)]
 
     placeholders = []
     for key in required:
@@ -179,7 +213,7 @@ def check_api_credentials() -> Tuple[bool, str]:
     if placeholders:
         return False, f"Placeholder values (set real keys): {', '.join(placeholders)}"
 
-    return True, "All API keys configured"
+    return True, "Required API keys configured"
 
 
 def check_market_hours() -> Tuple[bool, str]:
@@ -191,14 +225,18 @@ def check_market_hours() -> Tuple[bool, str]:
 def check_capital() -> Tuple[bool, str]:
     """Verify capital is sufficient."""
     try:
-        from core.order_executor import _get_available_capital
-        
+        from core.order_executor import _get_available_capital, _calculate_paper_capital_available
+
+        mode = os.getenv("TRADING_MODE", "PAPER").upper()
+        if mode == "PAPER":
+            capital = _calculate_paper_capital_available()
+            return True, f"Paper capital ₹{capital:,.0f}"
+
         capital = _get_available_capital()
         min_capital = 500
-        
         if capital < min_capital:
             return False, f"Capital ₹{capital:.0f} below minimum ₹{min_capital}"
-        
+
         return True, f"Capital ₹{capital:.0f}"
     except Exception as e:
         return False, str(e)
@@ -249,31 +287,70 @@ def run_preflight_checks() -> HealthCheck:
     return health
 
 
-def continuous_monitoring() -> HealthCheck:
-    """Lightweight health check during trading."""
-    health = HealthCheck()
-
-    # Reconcile any LIVE orders still awaiting broker confirmation
+def _publish_runtime_status(health: "HealthCheck"):
+    """Write lightweight runtime snapshot so Dashboard & Telegram never probe Kotak directly."""
     try:
-        import os
-        if os.getenv("TRADING_MODE", "PAPER") == "LIVE":
-            from core.order_verifier import reconcile_pending_orders
-            recon = reconcile_pending_orders()
-            pending = recon.get("still_pending", 0)
-            if pending:
-                health.warnings.append(
-                    f"{pending} order(s) still pending broker verification"
-                )
+        from core.safe_io import atomic_write_json
+        from core.state_manager import get_open_positions, get_trading_session_state
+        from core.circuit_breaker import get_status as get_all_status
+        from core.data_fetcher import get_feed_stats, get_last_tick_age_seconds
+        from core.order_executor import get_capital_snapshot
+        from core.market_calendar import is_market_session_open
+
+        feed_stats = get_feed_stats()
+        snapshot = {
+            "updated_at": datetime.now().isoformat(),
+            "ts": time.time(),
+            "trading_mode": os.getenv("TRADING_MODE", "PAPER").upper(),
+            "market_open": is_market_session_open(),
+            "broker_window_open": is_broker_window_open(),
+            "checks": dict(health.checks),
+            "errors": dict(health.errors),
+            "warnings": list(health.warnings),
+            "last_tick_age_sec": get_last_tick_age_seconds(),
+            "subscribed_count": len(feed_stats.get("subscribed", [])),
+            "tick_total": feed_stats.get("tick_total", 0),
+            "open_positions": len(get_open_positions() or []),
+            "session_state": get_trading_session_state(),
+            "breakers": get_all_status(),
+            "capital": get_capital_snapshot(),
+        }
+        atomic_write_json("data/runtime_status.json", snapshot, label="runtime status")
     except Exception as e:
-        logger.warning(f"Order reconciliation skipped: {e}")
-    
-    checks = [
-        ("Broker Connection", check_broker_connection),
-        ("Database", check_database),
-        ("Live Feed", lambda: check_live_feed(strict=True)),
-        ("Daily Loss Limit", check_max_daily_loss),
-    ]
-    
+        logger.warning("Runtime status snapshot skipped: %s", e)
+
+
+def continuous_monitoring() -> HealthCheck:
+    """Lightweight health check during trading; DB-only snapshot off-hours."""
+    health = HealthCheck()
+    broker_window = is_broker_window_open()
+
+    # Reconcile any LIVE orders still awaiting broker confirmation (only during trading window)
+    if broker_window:
+        try:
+            if os.getenv("TRADING_MODE", "PAPER").upper() == "LIVE":
+                from core.order_verifier import reconcile_pending_orders
+                recon = reconcile_pending_orders()
+                pending = recon.get("still_pending", 0)
+                if pending:
+                    health.warnings.append(
+                        f"{pending} order(s) still pending broker verification"
+                    )
+        except Exception as e:
+            logger.warning(f"Order reconciliation skipped: {e}")
+
+    if broker_window:
+        checks = [
+            ("Broker Connection", check_broker_connection),
+            ("Database", check_database),
+            ("Live Feed", lambda: check_live_feed(strict=True)),
+            ("Daily Loss Limit", check_max_daily_loss),
+        ]
+    else:
+        checks = [
+            ("Database", check_database),
+        ]
+
     for name, check_fn in checks:
         try:
             passed, msg = check_fn()
@@ -286,15 +363,13 @@ def continuous_monitoring() -> HealthCheck:
             health.errors[name] = str(e)
             logger.error(f"❌ {name}: {e}")
 
-    # ── S1 FIX: ACT on failures, don't just log them ──────────────────────────
-    # Previously this watchdog only appended warnings/errors and nothing consumed
-    # the result, so a dead feed/broker went unhandled while positions sat
-    # unmonitored. Now we self-heal (reconnect / restart feed) and escalate.
-    try:
-        _act_on_health(health)
-    except Exception as e:
-        logger.error(f"Health escalation handler failed: {e}", exc_info=True)
+    if broker_window:
+        try:
+            _act_on_health(health)
+        except Exception as e:
+            logger.error(f"Health escalation handler failed: {e}", exc_info=True)
 
+    _publish_runtime_status(health)
     return health
 
 
@@ -317,9 +392,11 @@ def _throttled_alert(key: str, message: str):
 
 
 def _act_on_health(health: "HealthCheck"):
-    """Self-heal + escalate on continuous-monitoring failures (S1)."""
-    import os as _os
+    """Self-heal + escalate on continuous-monitoring failures strictly during market hours."""
+    if not is_broker_window_open():
+        return
 
+    mode = os.getenv("TRADING_MODE", "PAPER").upper()
     has_open_positions = False
     market_open = False
     try:
@@ -337,7 +414,7 @@ def _act_on_health(health: "HealthCheck"):
     for name, passed in health.checks.items():
         _consec_fail[name] = 0 if passed else _consec_fail.get(name, 0) + 1
 
-    # 1) BROKER CONNECTION dead → re-authenticate (also rebinds the feed via R1 fix)
+    # 1) BROKER CONNECTION dead → re-authenticate (LIVE always, PAPER only if needed)
     if not health.checks.get("Broker Connection", True):
         logger.error("🔧 Health: broker connection down — attempting force_reconnect()")
         try:
@@ -346,13 +423,14 @@ def _act_on_health(health: "HealthCheck"):
             logger.info("✅ Health: force_reconnect() completed")
         except Exception as e:
             logger.error(f"force_reconnect() failed: {e}")
-        _throttled_alert(
-            "broker",
-            f"🚨 Broker connection DOWN ({_consec_fail.get('Broker Connection', 1)}x). "
-            f"Auto re-auth attempted. Open positions: {has_open_positions}.",
-        )
+        if mode == "LIVE":
+            _throttled_alert(
+                "broker",
+                f"🚨 Broker connection DOWN ({_consec_fail.get('Broker Connection', 1)}x). "
+                f"Auto re-auth attempted. Open positions: {has_open_positions}.",
+            )
 
-    # 2) LIVE FEED dead during market hours → restart feed; escalate if positions open
+    # 2) LIVE FEED stalled during regular session → restart feed; alert if open positions or repeat fail
     if market_open and not health.checks.get("Live Feed", True):
         logger.error("🔧 Health: live feed stalled during market hours — restarting feed")
         try:
@@ -360,12 +438,12 @@ def _act_on_health(health: "HealthCheck"):
             restart_live_feed()
         except Exception as e:
             logger.error(f"restart_live_feed() failed: {e}")
-        if has_open_positions:
+        if has_open_positions or _consec_fail.get("Live Feed", 0) >= 3:
             _throttled_alert(
                 "feed",
-                f"🚨 Live feed STALLED with OPEN positions "
-                f"({_consec_fail.get('Live Feed', 1)}x). Software stop-loss is BLIND. "
-                f"Feed restart attempted — verify broker/network immediately.",
+                f"🚨 Live feed STALLED "
+                f"({_consec_fail.get('Live Feed', 1)}x). Open positions: {has_open_positions}. "
+                f"Feed restart attempted.",
             )
 
     # 3) DAILY LOSS breached → order_executor.check_max_daily_loss already halts trading.

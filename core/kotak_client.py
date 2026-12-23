@@ -58,6 +58,19 @@ def _get_reconnect_min_interval() -> float:
     return _RECONNECT_MIN_INTERVAL
 
 
+def call_client_limits(client: Any) -> Any:
+    """Call client.limits() cleanly on kotakneoapi>=3.0 (no kwargs) with legacy fallback."""
+    try:
+        return client.limits()
+    except TypeError:
+        return client.limits(segment="ALL", exchange="ALL", product="ALL")
+
+
+def has_active_client() -> bool:
+    """Return True if a Kotak client instance currently exists in memory."""
+    return _client_instance is not None
+
+
 def get_client() -> Any:
     """
     Returns the active Kotak session.
@@ -101,9 +114,17 @@ def force_reconnect() -> Any:
 
     logger.warning("Force reconnect triggered — re-authenticating with Kotak...")
     try:
+        old_client = _client_instance
         try:
-            if _client_instance:
-                _client_instance.logout()
+            if old_client is not None:
+                from core.data_fetcher import _close_client_websocket
+                _close_client_websocket(old_client)
+        except Exception as e:
+            logger.debug("WebSocket cleanup before reconnect: %s", e)
+
+        try:
+            if old_client:
+                old_client.logout()
         except (ConnectionError, OSError, TimeoutError) as e:
             logger.debug("Logout failed (session likely closed): %s", e)
         except Exception as e:
@@ -142,7 +163,7 @@ def _create_and_login() -> Any:
     if NeoAPI is None:
         raise RuntimeError(
             "Kotak Neo API package is not installed. Install it with: "
-            "pip install \"git+https://github.com/Kotak-Neo/Kotak-neo-api-v2.git@v2.0.1#egg=neo_api_client\""
+            "pip install kotakneoapi==3.0.13"
         ) from _neo_import_error
 
     consumer_key   = os.getenv("KOTAK_CONSUMER_KEY")
@@ -183,7 +204,7 @@ def _create_and_login() -> Any:
 
     # Step 1 — Init client
     client = NeoAPI(
-        environment="PROD",  # ← Must be uppercase: PROD or UAT
+        environment="prod",
         access_token=None,
         neo_fin_key=None,
         consumer_key=consumer_key
@@ -200,16 +221,19 @@ def _create_and_login() -> Any:
         totp=totp_code,
     )
     logger.info(f"TOTP login response: {login_response}")
-    
-    # 🔥 DEBUG: Log ALL fields in totp_login response
-    if login_response and isinstance(login_response, dict):
-        login_data = login_response.get("data", {})
-        logger.info(f"🔍 TOTP login data keys: {list(login_data.keys())}")
-        for key, value in login_data.items():
-            if isinstance(value, str) and len(str(value)) > 100:
-                logger.debug(f"   {key}: {str(value)[:100]}... (truncated)")
-            else:
-                logger.debug(f"   {key}: {value}")
+
+    if not isinstance(login_response, dict) or login_response.get("Error") or login_response.get("error"):
+        raise RuntimeError(f"Kotak TOTP login failed: {login_response}")
+    login_data = login_response.get("data") or {}
+    if not isinstance(login_data, dict) or not login_data.get("token"):
+        raise RuntimeError(f"Kotak TOTP login missing view token: {login_response}")
+
+    logger.info(f"🔍 TOTP login data keys: {list(login_data.keys())}")
+    for key, value in login_data.items():
+        if isinstance(value, str) and len(str(value)) > 100:
+            logger.debug(f"   {key}: {str(value)[:100]}... (truncated)")
+        else:
+            logger.debug(f"   {key}: {value}")
 
     # Small buffer — let Kotak process the login
     time.sleep(2)
@@ -318,16 +342,17 @@ def is_session_alive() -> bool:
     if _client_instance is None:
         return False
     try:
-        response = _client_instance.limits(
-            segment="ALL", exchange="ALL", product="ALL"
-        )
+        response = call_client_limits(_client_instance)
         if not response or not isinstance(response, dict):
             return False
-            
+
+        if str(response.get("stat", "")).strip().lower() == "not_ok":
+            return False
+
         # Kotak NeoAPI returns {'Net': None, 'availablecash': None, 'data': None} when token expires
         if response.get("data") is None and response.get("Net") is None:
             return False
-            
+
         return True
     except Exception as e:
         logger.warning(f"Session health check failed: {e}")
@@ -340,6 +365,11 @@ def logout():
     global _client_instance
     if _client_instance:
         try:
+            try:
+                from core.data_fetcher import _close_client_websocket
+                _close_client_websocket(_client_instance)
+            except Exception:
+                pass
             _client_instance.logout()
             logger.info("Kotak session logged out cleanly.")
         except Exception as e:

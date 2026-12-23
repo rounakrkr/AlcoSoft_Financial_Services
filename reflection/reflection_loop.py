@@ -101,11 +101,15 @@ def _run_reflection_loop_impl():
         stats, trades, cognition_cycles, hypotheses, prediction_reviews
     )
 
-    # ── Call Owl Alpha for synthesis ───────────────────────────
-    insights = _call_owl_final(context)
-
-    if not insights:
-        logger.warning("Owl Alpha synthesis failed. Saving fallback reflection.")
+    # ── Call Owl Alpha for synthesis (only when cognition enabled) ──
+    from core.trading_settings import get as _cfg
+    if bool(_cfg("scheduling", "cognition_agents_enabled", False)):
+        insights = _call_owl_final(context)
+        if not insights:
+            logger.warning("Owl Alpha synthesis failed. Saving fallback reflection.")
+            insights = _fallback_final_reflection(today, stats, cognition_cycles)
+    else:
+        logger.info("Cognition agents disabled — using deterministic statistical reflection.")
         insights = _fallback_final_reflection(today, stats, cognition_cycles)
 
     insights["date"] = today
@@ -135,13 +139,16 @@ def _run_reflection_loop_impl():
         f"Cognition cycles: {len(cognition_cycles)}."
     )
     
-    # ── Update Adaptive Configuration ──────────────────────────
-    try:
-        logger.info("🔧 Updating adaptive configuration based on daily reflection...")
-        apply_adaptive_config()
-        logger.info("✅ Adaptive configuration updated successfully")
-    except Exception as e:
-        logger.warning(f"Adaptive config update failed (non-critical): {e}")
+    # ── Update Adaptive Configuration (only when mutations unlocked) ──
+    if bool(_cfg("risk", "adaptive_mutations_enabled", False)):
+        try:
+            logger.info("🔧 Updating adaptive configuration based on daily reflection...")
+            apply_adaptive_config()
+            logger.info("✅ Adaptive configuration updated successfully")
+        except Exception as e:
+            logger.warning(f"Adaptive config update failed (non-critical): {e}")
+    else:
+        logger.info("🔒 Adaptive config mutations frozen (adaptive_mutations_enabled=false).")
 
 
 
@@ -522,10 +529,14 @@ def _run_legacy_reflection(date: str):
     _save_reflection(date, insights)
     _update_running_learnings(insights)
 
-    try:
-        apply_adaptive_config()
-    except Exception as e:
-        logger.warning(f"Adaptive config update failed: {e}")
+    from core.trading_settings import get as _cfg
+    if bool(_cfg("risk", "adaptive_mutations_enabled", False)):
+        try:
+            apply_adaptive_config()
+        except Exception as e:
+            logger.warning(f"Adaptive config update failed: {e}")
+    else:
+        logger.info("🔒 Legacy reflection skipped adaptive config mutation (adaptive_mutations_enabled=false).")
 
 
 if __name__ == "__main__":

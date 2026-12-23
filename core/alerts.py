@@ -1,9 +1,12 @@
+import html
 import logging
 import os
 import json
+import re
 from datetime import datetime, time
 from typing import Optional
 from core.telegram_notifier import push_telegram_message
+from core.safe_io import atomic_write_json
 
 logger = logging.getLogger(__name__)
 
@@ -24,17 +27,16 @@ def is_quiet_window() -> bool:
     return False
 
 def save_last_alert(message: str, severity: str):
-    """Save the last alert to disk for the /health command to read."""
+    """Save the last alert to disk atomically for /health command."""
     try:
-        # Strip HTML tags for clean storage
-        clean_msg = message.replace("<b>", "").replace("</b>", "")
+        clean_msg = html.unescape(re.sub(r"<[^>]+>", "", str(message)))
         data = {
             "message": clean_msg,
             "severity": severity,
-            "time": datetime.now().strftime("%H:%M:%S")
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "iso_time": datetime.now().isoformat(),
         }
-        with open(LAST_ALERT_FILE, "w") as f:
-            json.dump(data, f)
+        atomic_write_json(LAST_ALERT_FILE, data, label="last alert", log=logger)
     except Exception as e:
         logger.error(f"Failed to save last alert: {e}")
 
@@ -120,27 +122,34 @@ def send_alert(message: str, severity: str = "INFO") -> bool:
     NotificationService.broadcast(message, priority)
     return True
 
-def alert_buy(symbol: str, qty: int, price: float, strategy: str, order_id: str = ""):
+def alert_buy(symbol: str, qty: int, price: float, strategy: str, order_id: str = "", direction: str = "LONG"):
+    safe_sym = html.escape(str(symbol))
+    safe_strat = html.escape(str(strategy))
+    is_short = str(direction or "LONG").strip().upper() == "SHORT"
+    icon = "🔴" if is_short else "🟢"
+    dir_label = "Short" if is_short else "Long"
     message = (
-        f"🟢 <b>ENTRY: {symbol} (Long)</b>\n"
+        f"{icon} <b>ENTRY: {safe_sym} ({dir_label})</b>\n"
         f"Price: ₹{price:.2f} | Qty: {qty}\n"
-        f"Reason: {strategy}"
+        f"Reason: {safe_strat}"
     )
     NotificationService.broadcast(message, "HIGH")
 
 def alert_sell(symbol: str, qty: int, price: float, reason: str, pnl: Optional[float] = None):
     """Tone mapping ensures stops are not presented as failures."""
+    safe_sym = html.escape(str(symbol))
+    safe_reason = html.escape(str(reason))
     if "SQUAREOFF" in reason.upper():
-        header = f"⏱️ <b>INTRADAY SQUARE-OFF: {symbol}</b>"
+        header = f"⏱️ <b>INTRADAY SQUARE-OFF: {safe_sym}</b>"
         footer = "Status: Closed by time limit."
     elif pnl is not None and pnl < 0:
-        header = f"🛡️ <b>STOP EXECUTED: {symbol}</b>"
+        header = f"🛡️ <b>STOP EXECUTED: {safe_sym}</b>"
         footer = "Status: Risk managed successfully."
     elif pnl is not None and pnl > 0:
-        header = f"🎯 <b>TARGET HIT: {symbol}</b>"
+        header = f"🎯 <b>TARGET HIT: {safe_sym}</b>"
         footer = "Status: Closed."
     else:
-        header = f"📉 <b>CLOSED: {symbol}</b>"
+        header = f"📉 <b>CLOSED: {safe_sym}</b>"
         footer = "Status: Flat."
         
     pnl_line = f"\nRealized: ₹{pnl:+.2f}" if pnl is not None else ""
@@ -148,13 +157,13 @@ def alert_sell(symbol: str, qty: int, price: float, reason: str, pnl: Optional[f
     message = (
         f"{header}\n"
         f"Exit: ₹{price:.2f} | Qty: {qty}\n"
-        f"Reason: {reason}{pnl_line}\n"
+        f"Reason: {safe_reason}{pnl_line}\n"
         f"{footer}"
     )
     NotificationService.broadcast(message, "HIGH")
 
 def alert_critical(message: str):
-    NotificationService.broadcast(f"🚨 <b>CRITICAL:</b> {message}", "CRITICAL")
+    NotificationService.broadcast(f"🚨 <b>CRITICAL:</b> {html.escape(str(message))}", "CRITICAL")
     
 def alert_drawdown_lock(pnl: float):
     message = (

@@ -3,7 +3,7 @@ import zipfile
 
 def create_deploy_zip(output_filename):
     # Whitelisted top-level directories to include completely (except __pycache__ etc)
-    allowed_dirs = {'core', 'screener', 'dashboard', 'config', 'scripts'}
+    allowed_dirs = {'core', 'screener', 'dashboard', 'config', 'scripts', 'reflection'}
     
     # Whitelisted top-level files
     allowed_root_files = {

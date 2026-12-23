@@ -19,6 +19,14 @@ class StrategySetDefinition:
     base_confidence: float = 70.0
     confidence_weight: float = 1.0
     notes: str = ""
+    applicable_side: str = "BOTH"
+
+    def matches_direction(self, direction: str) -> bool:
+        """True if this set applies to the given trade direction (LONG/SHORT)."""
+        app = str(self.applicable_side or "BOTH").strip().upper()
+        if app == "BOTH":
+            return True
+        return app == str(direction or "").strip().upper()
 
 
 @dataclass(frozen=True)
@@ -102,6 +110,10 @@ def _parse_sets(raw_sets: list[dict], side: str) -> tuple[StrategySetDefinition,
 
         conditions = _parse_conditions(item, side, idx, name)
 
+        raw_app_side = str(item.get("applicable_side", "BOTH")).strip().upper()
+        if raw_app_side not in ("LONG", "SHORT", "BOTH"):
+            raw_app_side = "BOTH"
+
         parsed.append(
             StrategySetDefinition(
                 side=side,
@@ -125,6 +137,7 @@ def _parse_sets(raw_sets: list[dict], side: str) -> tuple[StrategySetDefinition,
                     f"{name}.confidence_weight",
                 ),
                 notes=str(item.get("notes", "")).strip(),
+                applicable_side=raw_app_side,
             )
         )
 

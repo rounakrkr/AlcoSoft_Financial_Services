@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 # OpenRouter Configuration
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_KEY_2", "")  # Cognition agent key
-OPENROUTER_BASE_URL = "https://openrouter.io/api/v1"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_MODEL = "mistralai/mistral-7b-instruct"  # Fallback model
 
 # Ollama Configuration

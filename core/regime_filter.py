@@ -9,10 +9,13 @@ Calculates both Bull and Bear regimes based on Nifty 50 gap breadth.
 """
 
 import logging
-from datetime import date
+import time as _time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime, time as dt_time
 from typing import Optional
 
 from core import trading_settings
+from core.market_calendar import is_trading_day
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +25,17 @@ logger = logging.getLogger(__name__)
 _cache_date: Optional[date] = None
 _cache_bull: bool = False
 _cache_bear: bool = False
+_last_attempt_ts: float = 0.0
+_RETRY_COOLDOWN_SEC = 5.0
+
+
+def reset_regime_cache():
+    """Clear daily cached regime state (called on new trading day reset)."""
+    global _cache_date, _cache_bull, _cache_bear, _last_attempt_ts
+    _cache_date = None
+    _cache_bull = False
+    _cache_bear = False
+    _last_attempt_ts = 0.0
 
 
 def is_bull_day() -> bool:
@@ -37,22 +51,32 @@ def is_bear_day() -> bool:
 
 
 def _ensure_computed():
-    global _cache_date, _cache_bull, _cache_bear
+    global _cache_date, _cache_bull, _cache_bear, _last_attempt_ts
     today = date.today()
     if _cache_date == today:
         return
-    
-    bull_res, bear_res = _compute_regimes()
-    _cache_date = today
+
+    if not is_trading_day(today):
+        return
+
+    now_ts = _time.time()
+    if now_ts - _last_attempt_ts < _RETRY_COOLDOWN_SEC:
+        return
+    _last_attempt_ts = now_ts
+
+    bull_res, bear_res, is_final = _compute_regimes()
     _cache_bull = bull_res
     _cache_bear = bear_res
+    if not is_final:
+        return
 
-    # Send alerts
+    _cache_date = today
+
+    # Send alerts only once final regime is determined for today
     try:
         from core.alerts import NotificationService
-        from datetime import datetime
         today_str = datetime.now().strftime("%d %b %Y")
-        
+
         if bull_res:
             msg = f"🟢 <b>BULL REGIME CONFIRMED — {today_str}</b>\nUniverse gap up threshold met. Long Engine ENABLED."
             logger.info("[RegimeFilter] BULL REGIME CONFIRMED — Long Engine ENABLED.")
@@ -69,82 +93,108 @@ def _ensure_computed():
         logger.warning(f"[RegimeFilter] Telegram alert failed: {e}")
 
 
-def _compute_regimes() -> tuple[bool, bool]:
+def _compute_regimes() -> tuple[bool, bool, bool]:
     """
     Check today's open vs yesterday's close for all Midcap 50 stocks.
-    
-    today_open  → WebSocket first tick (data_fetcher._current_candle open)
-    prev_close  → Upstox daily candle API (last completed candle's close)
-    
-    Returns (is_bull, is_bear)
+
+    today_open  → Today's WebSocket first tick (data_fetcher.get_today_open)
+    prev_close  → Upstox daily candle API (last completed prior-day close)
+
+    Returns (is_bull, is_bear, is_final). If ticks are not ready yet before
+    09:18 IST, returns (False, False, False) so the next loop retries without
+    permanently locking NO REGIME or freezing the event loop.
     """
     try:
-        import time as _time
-        from datetime import datetime, time as dt_time
-
-        # ── 15-second buffer: ensure all WebSocket ticks have arrived ──
-        market_open = datetime.now().replace(hour=9, minute=15, second=15, microsecond=0)
         now = datetime.now()
-        if now < market_open:
-            wait_sec = (market_open - now).total_seconds()
-            if 0 < wait_sec < 60:
-                logger.info(f"[RegimeFilter] Waiting {wait_sec:.0f}s for ticks to stabilize...")
-                _time.sleep(wait_sec)
+        today = now.date()
 
-        bull_gap_pct    = trading_settings.get("risk", "regime_bull_gap_pct",      0.006)
-        bear_gap_pct    = trading_settings.get("risk", "regime_bear_gap_pct",     -0.006)
-        bull_breadth_pct = trading_settings.get("risk", "regime_bull_breadth_pct", 0.30)
-        bear_breadth_pct = trading_settings.get("risk", "regime_bear_breadth_pct", 0.50)
+        # Wait non-blockingly for market open stabilization (9:15:15 IST)
+        if now.time() < dt_time(9, 15, 15):
+            logger.debug("[RegimeFilter] Waiting for 09:15:15 tick stabilization before locking regime.")
+            return False, False, False
+
+        bull_gap_pct     = float(trading_settings.get("risk", "regime_bull_gap_pct",      0.006))
+        bear_gap_pct     = float(trading_settings.get("risk", "regime_bear_gap_pct",     -0.006))
+        bull_breadth_pct = float(trading_settings.get("risk", "regime_bull_breadth_pct", 0.30))
+        bear_breadth_pct = float(trading_settings.get("risk", "regime_bear_breadth_pct", 0.50))
+        min_sample_size  = int(trading_settings.get("risk", "regime_min_sample_stocks",   30))
 
         from screener.morning_screener import MIDCAP_50, _fetch_yahoo_history
-        from core.data_fetcher import get_forming_open
+        from core import data_fetcher
+
+        get_open_fn = getattr(data_fetcher, "get_today_open", data_fetcher.get_forming_open)
+
+        open_prices: dict[str, float] = {}
+        skipped_no_tick = 0
+        for symbol in MIDCAP_50:
+            today_open = get_open_fn(symbol)
+            if today_open is None or today_open <= 0:
+                skipped_no_tick += 1
+            else:
+                open_prices[symbol] = float(today_open)
+
+        if not open_prices:
+            if now.time() < dt_time(9, 18, 0):
+                logger.info("[RegimeFilter] 0 today ticks arrived yet — retrying shortly.")
+                return False, False, False
+            logger.warning("[RegimeFilter] No today ticks received by 09:18 — failing CLOSED (NO REGIME).")
+            return False, False, True
+
+        def _fetch_prev_close(symbol: str) -> tuple[str, float | None]:
+            try:
+                df = _fetch_yahoo_history(symbol, period="5d", interval="1d", timeout=5.0)
+                if df is None or df.empty:
+                    return symbol, None
+                df = df.copy()
+                df.columns = [c.lower() for c in df.columns]
+                df.dropna(subset=["close"], inplace=True)
+                # Ensure prev_close is strictly from prior trading days (< today)
+                try:
+                    df = df[df.index.date < today]
+                except Exception:
+                    pass
+                if df.empty:
+                    return symbol, None
+                prev_close = float(df["close"].iloc[-1])
+                return symbol, (prev_close if prev_close > 0 else None)
+            except Exception:
+                return symbol, None
+
+        prev_closes: dict[str, float] = {}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(_fetch_prev_close, sym) for sym in open_prices]
+            for fut in as_completed(futures):
+                sym, prev_close = fut.result()
+                if prev_close is not None:
+                    prev_closes[sym] = prev_close
 
         bull_count = 0
         bear_count = 0
         total_count = 0
-        skipped_no_tick = 0
-
-        for symbol in MIDCAP_50:
-            try:
-                # ── Step 1: today's open from WebSocket first tick ──
-                today_open = get_forming_open(symbol)
-                if today_open is None:
-                    skipped_no_tick += 1
-                    continue
-
-                # ── Step 2: prev day close from Upstox daily candles ──
-                # _fetch_yahoo_history + _drop_incomplete_candle_if_present
-                # guarantees iloc[-1] = last COMPLETED daily candle (= prev trading day)
-                df = _fetch_yahoo_history(symbol, period="5d", interval="1d")
-                if df is None or df.empty or len(df) < 1:
-                    continue
-                df.columns = [c.lower() for c in df.columns]
-                df.dropna(subset=["close"], inplace=True)
-                if len(df) < 1:
-                    continue
-
-                prev_close = float(df["close"].iloc[-1])
-
-                if prev_close <= 0:
-                    continue
-
-                gap_pct = (today_open - prev_close) / prev_close
-                total_count += 1
-                
-                if gap_pct >= bull_gap_pct:
-                    bull_count += 1
-                elif gap_pct <= bear_gap_pct:
-                    bear_count += 1
-
-            except Exception:
+        for symbol, today_open in open_prices.items():
+            prev_close = prev_closes.get(symbol)
+            if not prev_close:
                 continue
+            gap_pct = (today_open - prev_close) / prev_close
+            total_count += 1
+            if gap_pct >= bull_gap_pct:
+                bull_count += 1
+            elif gap_pct <= bear_gap_pct:
+                bear_count += 1
 
         if skipped_no_tick > 0:
-            logger.info(f"[RegimeFilter] Skipped {skipped_no_tick} stocks (no WebSocket tick yet)")
+            logger.info(f"[RegimeFilter] Skipped {skipped_no_tick} stocks (no today WebSocket tick yet)")
+
+        effective_min = min(min_sample_size, len(MIDCAP_50))
+        if total_count < effective_min and now.time() < dt_time(9, 18, 0):
+            logger.info(
+                f"[RegimeFilter] Only {total_count}/{effective_min} stocks ready — retrying until 09:18."
+            )
+            return False, False, False
 
         if total_count == 0:
-            logger.warning("[RegimeFilter] No data fetched — failing CLOSED (NO REGIME, both engines blocked).")
-            return False, False
+            logger.warning("[RegimeFilter] No valid prev_close pairs — failing CLOSED (NO REGIME, both engines blocked).")
+            return False, False, True
 
         bull_ratio = bull_count / total_count
         bear_ratio = bear_count / total_count
@@ -160,13 +210,13 @@ def _compute_regimes() -> tuple[bool, bool]:
 
         # Can't be both. If somehow both meet threshold, prefer bear (safer).
         if is_bull and is_bear:
-            is_bear = False
+            is_bull = False
 
-        return is_bull, is_bear
+        return is_bull, is_bear, True
 
     except Exception as e:
         logger.error(f"[RegimeFilter] Computation error: {e} — failing CLOSED (NO REGIME).")
-        return False, False
+        return False, False, True
 
 
 def force_bull(value: bool = True):

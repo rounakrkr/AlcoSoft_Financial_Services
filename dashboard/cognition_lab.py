@@ -170,7 +170,7 @@ def today_reflection():
         
         if reflection:
             return jsonify({
-                "date": reflection.get("reflection_date", ""),
+                "date": reflection.get("date", reflection.get("reflection_date", "")),
                 "summary": reflection.get("cognition_summary", ""),
                 "strongest_patterns": reflection.get("strongest_patterns", []),
                 "failed_assumptions": reflection.get("failed_assumptions", []),
@@ -482,6 +482,16 @@ def cognition_dashboard():
         </div>
 
         <script>
+            function escapeHtml(val) {
+                if (val === null || val === undefined) return '';
+                return String(val)
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;')
+                    .replace(/'/g, '&#39;');
+            }
+
             async function loadData() {
                 try {
                     // System Status
@@ -508,7 +518,7 @@ def cognition_dashboard():
                     const hypRes = await fetch('/cognition/hypotheses');
                     const hypotheses = await hypRes.json();
                     const hypHtml = hypotheses.hypotheses.slice(0, 3).map(h =>
-                        `<div class="metric"><span class="metric-label">${h.hypothesis}</span><span class="metric-value">${(h.confidence * 100).toFixed(0)}%</span></div>`
+                        `<div class="metric"><span class="metric-label">${escapeHtml(h.hypothesis)}</span><span class="metric-value">${(h.confidence * 100).toFixed(0)}%</span></div>`
                     ).join('');
                     document.getElementById('hypotheses-content').innerHTML = hypHtml || '<p class="info-text">No active hypotheses yet</p>';
 
@@ -517,10 +527,10 @@ def cognition_dashboard():
                     const reflection = await refRes.json();
                     document.getElementById('reflection-content').innerHTML = `
                         <div class="metric"><span class="metric-label">Summary:</span></div>
-                        <p style="margin:10px 0; color:#2c3e50; font-size:14px;">${reflection.summary}</p>
-                        <div class="metric"><span class="metric-label">Regime:</span><span class="metric-value">${reflection.regime_behavior}</span></div>
+                        <p style="margin:10px 0; color:#2c3e50; font-size:14px;">${escapeHtml(reflection.summary)}</p>
+                        <div class="metric"><span class="metric-label">Regime:</span><span class="metric-value">${escapeHtml(reflection.regime_behavior)}</span></div>
                         <div class="metric"><span class="metric-label">Confidence:</span><span class="metric-value">${(reflection.confidence * 100).toFixed(0)}%</span></div>
-                        ${reflection.watch_themes.length > 0 ? `<div class="metric"><span class="metric-label">Watch:</span><span class="metric-value">${reflection.watch_themes.join(', ')}</span></div>` : ''}
+                        ${reflection.watch_themes.length > 0 ? `<div class="metric"><span class="metric-label">Watch:</span><span class="metric-value">${reflection.watch_themes.map(escapeHtml).join(', ')}</span></div>` : ''}
                     `;
 
                     // Adaptive data

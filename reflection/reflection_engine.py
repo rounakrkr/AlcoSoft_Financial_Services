@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 import math
+from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
 
@@ -27,120 +28,139 @@ DB_PATH.parent.mkdir(exist_ok=True)
 SNAPSHOTS_DIR.mkdir(exist_ok=True)
 
 
+@contextmanager
+def _db_conn():
+    """Open reflection SQLite connection with busy_timeout and guaranteed cleanup."""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        yield conn
+    finally:
+        conn.close()
+
+
 # ════════════════════════════════════════════════════════════
 #   DATABASE INITIALIZATION
 # ════════════════════════════════════════════════════════════
 
 def _init_db():
-    """Create tables if not exist."""
+    """Create tables if not exist and configure WAL + performance indexes."""
     conn = sqlite3.connect(DB_PATH, timeout=30)
-    c = conn.cursor()
-    
-    # Signal performance tracking
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS signal_performance (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            signal_name TEXT UNIQUE NOT NULL,
-            total_trades INTEGER DEFAULT 0,
-            winning_trades INTEGER DEFAULT 0,
-            losing_trades INTEGER DEFAULT 0,
-            win_rate REAL DEFAULT 0.0,
-            avg_profit REAL DEFAULT 0.0,
-            avg_loss REAL DEFAULT 0.0,
-            avg_rr REAL DEFAULT 0.0,
-            avg_drawdown REAL DEFAULT 0.0,
-            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    # Time window performance tracking
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS time_window_performance (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            time_window TEXT UNIQUE NOT NULL,
-            trade_count INTEGER DEFAULT 0,
-            win_rate REAL DEFAULT 0.0,
-            avg_pnl REAL DEFAULT 0.0,
-            failure_rate REAL DEFAULT 0.0,
-            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    # Symbol behavior tracking
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS symbol_behavior (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            symbol TEXT UNIQUE NOT NULL,
-            sl_hit_freq REAL DEFAULT 0.0,
-            recovery_prob REAL DEFAULT 0.0,
-            avg_drawdown REAL DEFAULT 0.0,
-            volatility_profile TEXT DEFAULT 'NORMAL',
-            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    # Trade records (for historical analysis)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS trade_records (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            signal_name TEXT NOT NULL,
-            symbol TEXT NOT NULL,
-            entry_price REAL NOT NULL,
-            exit_price REAL NOT NULL,
-            pnl REAL NOT NULL,
-            confidence REAL NOT NULL,
-            time_window TEXT NOT NULL,
-            drawdown REAL DEFAULT 0.0,
-            sl_hit BOOLEAN DEFAULT 0,
-            recovered BOOLEAN DEFAULT 0,
-            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    # Historical multipliers for EMA smoothing
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS multiplier_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            multiplier_type TEXT NOT NULL,
-            multiplier_key TEXT NOT NULL,
-            multiplier_value REAL NOT NULL,
-            raw_calculated_value REAL NOT NULL,
-            sample_size INTEGER DEFAULT 0,
-            confidence_strength REAL DEFAULT 0.0,
-            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE(multiplier_type, multiplier_key)
-        )
-    """)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+        c = conn.cursor()
+        
+        # Signal performance tracking
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS signal_performance (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                signal_name TEXT UNIQUE NOT NULL,
+                total_trades INTEGER DEFAULT 0,
+                winning_trades INTEGER DEFAULT 0,
+                losing_trades INTEGER DEFAULT 0,
+                win_rate REAL DEFAULT 0.0,
+                avg_profit REAL DEFAULT 0.0,
+                avg_loss REAL DEFAULT 0.0,
+                avg_rr REAL DEFAULT 0.0,
+                avg_drawdown REAL DEFAULT 0.0,
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        
+        # Time window performance tracking
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS time_window_performance (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                time_window TEXT UNIQUE NOT NULL,
+                trade_count INTEGER DEFAULT 0,
+                win_rate REAL DEFAULT 0.0,
+                avg_pnl REAL DEFAULT 0.0,
+                failure_rate REAL DEFAULT 0.0,
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        
+        # Symbol behavior tracking
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS symbol_behavior (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                symbol TEXT UNIQUE NOT NULL,
+                sl_hit_freq REAL DEFAULT 0.0,
+                recovery_prob REAL DEFAULT 0.0,
+                avg_drawdown REAL DEFAULT 0.0,
+                volatility_profile TEXT DEFAULT 'NORMAL',
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        
+        # Trade records (for historical analysis)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS trade_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                signal_name TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                entry_price REAL NOT NULL,
+                exit_price REAL NOT NULL,
+                pnl REAL NOT NULL,
+                confidence REAL NOT NULL,
+                time_window TEXT NOT NULL,
+                drawdown REAL DEFAULT 0.0,
+                sl_hit BOOLEAN DEFAULT 0,
+                recovered BOOLEAN DEFAULT 0,
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        
+        # Historical multipliers for EMA smoothing
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS multiplier_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                multiplier_type TEXT NOT NULL,
+                multiplier_key TEXT NOT NULL,
+                multiplier_value REAL NOT NULL,
+                raw_calculated_value REAL NOT NULL,
+                sample_size INTEGER DEFAULT 0,
+                confidence_strength REAL DEFAULT 0.0,
+                last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(multiplier_type, multiplier_key)
+            )
+        """)
 
-    # Multiplier change log for audit and history tracking
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS multiplier_change_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            multiplier_type TEXT NOT NULL,
-            multiplier_key TEXT NOT NULL,
-            previous_value REAL,
-            new_value REAL NOT NULL,
-            raw_calculated_value REAL NOT NULL,
-            sample_size INTEGER DEFAULT 0,
-            confidence_strength REAL DEFAULT 0.0,
-            reason_source TEXT DEFAULT 'adaptive_update',
-            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    
-    # Adaptive config history for auditing
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS config_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            config_date DATE NOT NULL,
-            config_json TEXT NOT NULL,
-            changes_made TEXT NOT NULL,
-            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+        # Multiplier change log for audit and history tracking
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS multiplier_change_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                multiplier_type TEXT NOT NULL,
+                multiplier_key TEXT NOT NULL,
+                previous_value REAL,
+                new_value REAL NOT NULL,
+                raw_calculated_value REAL NOT NULL,
+                sample_size INTEGER DEFAULT 0,
+                confidence_strength REAL DEFAULT 0.0,
+                reason_source TEXT DEFAULT 'adaptive_update',
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        
+        # Adaptive config history for auditing
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS config_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                config_date DATE NOT NULL,
+                config_json TEXT NOT NULL,
+                changes_made TEXT NOT NULL,
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
-    conn.commit()
-    conn.close()
+        c.execute("CREATE INDEX IF NOT EXISTS idx_tr_signal_ts ON trade_records(signal_name, timestamp)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_tr_symbol ON trade_records(symbol)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_tr_tw ON trade_records(time_window)")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 # F023: Wrap DB init so a disk/permission error doesn't crash the import chain
@@ -186,16 +206,15 @@ def _get_weighted_trade_stats(signal_name: str, decay_half_life_days: int = 30) 
     Older trades influence results less, allowing adaptation to market changes.
     """
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            SELECT pnl, timestamp FROM trade_records 
-            WHERE signal_name = ?
-        """, (signal_name,))
-        
-        trades = c.fetchall()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                SELECT pnl, timestamp FROM trade_records 
+                WHERE signal_name = ?
+            """, (signal_name,))
+
+            trades = c.fetchall()
         
         if not trades:
             return {"total_weighted_trades": 0, "weighted_wins": 0, "weighted_losses": 0}
@@ -312,16 +331,15 @@ def _get_historical_multiplier(multiplier_type: str, multiplier_key: str) -> Opt
     Returns None if no previous multiplier exists (first update).
     """
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            SELECT multiplier_value FROM multiplier_history
-            WHERE multiplier_type = ? AND multiplier_key = ?
-        """, (multiplier_type, multiplier_key))
-        
-        row = c.fetchone()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                SELECT multiplier_value FROM multiplier_history
+                WHERE multiplier_type = ? AND multiplier_key = ?
+            """, (multiplier_type, multiplier_key))
+
+            row = c.fetchone()
         
         if row:
             return row[0]
@@ -350,51 +368,50 @@ def _store_multiplier_history(
     confidence_strength: 0.0-1.0 confidence in calculation
     """
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
+        with _db_conn() as conn:
+            c = conn.cursor()
 
-        c.execute("""
-            SELECT multiplier_value FROM multiplier_history
-            WHERE multiplier_type = ? AND multiplier_key = ?
-        """, (multiplier_type, multiplier_key))
-        existing = c.fetchone()
-        previous_value = existing[0] if existing else None
-        
-        c.execute("""
-            INSERT INTO multiplier_history 
-            (multiplier_type, multiplier_key, multiplier_value, raw_calculated_value, 
-             sample_size, confidence_strength)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(multiplier_type, multiplier_key) DO UPDATE SET
-                multiplier_value = ?,
-                raw_calculated_value = ?,
-                sample_size = ?,
-                confidence_strength = ?,
-                last_updated = CURRENT_TIMESTAMP
-        """, (
-            multiplier_type, multiplier_key, multiplier_value, raw_calculated_value,
-            sample_size, confidence_strength,
-            multiplier_value, raw_calculated_value, sample_size, confidence_strength
-        ))
+            c.execute("""
+                SELECT multiplier_value FROM multiplier_history
+                WHERE multiplier_type = ? AND multiplier_key = ?
+            """, (multiplier_type, multiplier_key))
+            existing = c.fetchone()
+            previous_value = existing[0] if existing else None
 
-        c.execute("""
-            INSERT INTO multiplier_change_log
-            (multiplier_type, multiplier_key, previous_value, new_value, raw_calculated_value,
-             sample_size, confidence_strength, reason_source)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            multiplier_type,
-            multiplier_key,
-            previous_value,
-            multiplier_value,
-            raw_calculated_value,
-            sample_size,
-            confidence_strength,
-            "adaptive_update",
-        ))
-        
-        conn.commit()
-        conn.close()
+            c.execute("""
+                INSERT INTO multiplier_history 
+                (multiplier_type, multiplier_key, multiplier_value, raw_calculated_value, 
+                 sample_size, confidence_strength)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(multiplier_type, multiplier_key) DO UPDATE SET
+                    multiplier_value = ?,
+                    raw_calculated_value = ?,
+                    sample_size = ?,
+                    confidence_strength = ?,
+                    last_updated = CURRENT_TIMESTAMP
+            """, (
+                multiplier_type, multiplier_key, multiplier_value, raw_calculated_value,
+                sample_size, confidence_strength,
+                multiplier_value, raw_calculated_value, sample_size, confidence_strength
+            ))
+
+            c.execute("""
+                INSERT INTO multiplier_change_log
+                (multiplier_type, multiplier_key, previous_value, new_value, raw_calculated_value,
+                 sample_size, confidence_strength, reason_source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                multiplier_type,
+                multiplier_key,
+                previous_value,
+                multiplier_value,
+                raw_calculated_value,
+                sample_size,
+                confidence_strength,
+                "adaptive_update",
+            ))
+
+            conn.commit()
         
     except Exception as e:
         logger.error(f"Failed to store multiplier history: {e}")
@@ -403,19 +420,18 @@ def _store_multiplier_history(
 def _save_config_history(config_dict: dict, changes_made: str):
     """Save adaptive config update to history table for auditing."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        config_json = json.dumps(config_dict)
-        today = datetime.now().date()
-        
-        c.execute("""
-            INSERT INTO config_history (config_date, config_json, changes_made)
-            VALUES (?, ?, ?)
-        """, (today, config_json, changes_made))
-        
-        conn.commit()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            config_json = json.dumps(config_dict)
+            today = datetime.now().date()
+
+            c.execute("""
+                INSERT INTO config_history (config_date, config_json, changes_made)
+                VALUES (?, ?, ?)
+            """, (today, config_json, changes_made))
+
+            conn.commit()
         
     except Exception as e:
         logger.error(f"Failed to save config history: {e}")
@@ -444,21 +460,20 @@ def record_trade(
     if not _db_available:
         return False
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            INSERT INTO trade_records 
-            (signal_name, symbol, entry_price, exit_price, pnl, confidence, 
-             time_window, drawdown, sl_hit, recovered)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            signal_name, symbol, entry_price, exit_price, pnl, confidence,
-            time_window, drawdown, int(sl_hit), int(recovered)
-        ))
-        
-        conn.commit()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                INSERT INTO trade_records 
+                (signal_name, symbol, entry_price, exit_price, pnl, confidence, 
+                 time_window, drawdown, sl_hit, recovered)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                signal_name, symbol, entry_price, exit_price, pnl, confidence,
+                time_window, drawdown, int(sl_hit), int(recovered)
+            ))
+
+            conn.commit()
         
         # Update derived statistics
         update_signal_stats(signal_name)
@@ -483,60 +498,58 @@ def record_trade(
 def update_signal_stats(signal_name: str):
     """Recalculate signal statistics from trade records."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        # Fetch all trades for this signal
-        c.execute("""
-            SELECT pnl, drawdown FROM trade_records 
-            WHERE signal_name = ?
-        """, (signal_name,))
-        
-        trades = c.fetchall()
-        if not trades:
-            conn.close()
-            return
-        
-        total_trades = len(trades)
-        winning_trades = sum(1 for pnl, _ in trades if pnl > 0)
-        losing_trades = total_trades - winning_trades
-        
-        win_rate = (winning_trades / total_trades * 100) if total_trades > 0 else 0.0
-        
-        winning_pnls = [pnl for pnl, _ in trades if pnl >= 0]
-        losing_pnls = [abs(pnl) for pnl, _ in trades if pnl < 0]
-        
-        avg_profit = sum(winning_pnls) / len(winning_pnls) if winning_pnls else 0.0
-        avg_loss = sum(losing_pnls) / len(losing_pnls) if losing_pnls else 0.0
-        
-        avg_rr = avg_profit / avg_loss if avg_loss > 0 else 0.0
-        avg_drawdown = sum(dd for _, dd in trades) / total_trades if total_trades > 0 else 0.0
-        
-        # Update or insert
-        c.execute("""
-            INSERT INTO signal_performance 
-            (signal_name, total_trades, winning_trades, losing_trades, 
-             win_rate, avg_profit, avg_loss, avg_rr, avg_drawdown)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(signal_name) DO UPDATE SET
-                total_trades = ?,
-                winning_trades = ?,
-                losing_trades = ?,
-                win_rate = ?,
-                avg_profit = ?,
-                avg_loss = ?,
-                avg_rr = ?,
-                avg_drawdown = ?,
-                last_updated = CURRENT_TIMESTAMP
-        """, (
-            signal_name, total_trades, winning_trades, losing_trades,
-            win_rate, avg_profit, avg_loss, avg_rr, avg_drawdown,
-            total_trades, winning_trades, losing_trades,
-            win_rate, avg_profit, avg_loss, avg_rr, avg_drawdown
-        ))
-        
-        conn.commit()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            # Fetch all trades for this signal
+            c.execute("""
+                SELECT pnl, drawdown FROM trade_records 
+                WHERE signal_name = ?
+            """, (signal_name,))
+
+            trades = c.fetchall()
+            if not trades:
+                return
+
+            total_trades = len(trades)
+            winning_trades = sum(1 for pnl, _ in trades if pnl > 0)
+            losing_trades = total_trades - winning_trades
+
+            win_rate = (winning_trades / total_trades * 100) if total_trades > 0 else 0.0
+
+            winning_pnls = [pnl for pnl, _ in trades if pnl >= 0]
+            losing_pnls = [abs(pnl) for pnl, _ in trades if pnl < 0]
+
+            avg_profit = sum(winning_pnls) / len(winning_pnls) if winning_pnls else 0.0
+            avg_loss = sum(losing_pnls) / len(losing_pnls) if losing_pnls else 0.0
+
+            avg_rr = avg_profit / avg_loss if avg_loss > 0 else 0.0
+            avg_drawdown = sum(dd for _, dd in trades) / total_trades if total_trades > 0 else 0.0
+
+            # Update or insert
+            c.execute("""
+                INSERT INTO signal_performance 
+                (signal_name, total_trades, winning_trades, losing_trades, 
+                 win_rate, avg_profit, avg_loss, avg_rr, avg_drawdown)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(signal_name) DO UPDATE SET
+                    total_trades = ?,
+                    winning_trades = ?,
+                    losing_trades = ?,
+                    win_rate = ?,
+                    avg_profit = ?,
+                    avg_loss = ?,
+                    avg_rr = ?,
+                    avg_drawdown = ?,
+                    last_updated = CURRENT_TIMESTAMP
+            """, (
+                signal_name, total_trades, winning_trades, losing_trades,
+                win_rate, avg_profit, avg_loss, avg_rr, avg_drawdown,
+                total_trades, winning_trades, losing_trades,
+                win_rate, avg_profit, avg_loss, avg_rr, avg_drawdown
+            ))
+
+            conn.commit()
         
         logger.debug(
             f"🔧 Signal stats updated: {signal_name} | "
@@ -555,45 +568,43 @@ def update_signal_stats(signal_name: str):
 def update_time_window_stats(time_window: str):
     """Recalculate time window statistics from trade records."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            SELECT pnl FROM trade_records 
-            WHERE time_window = ?
-        """, (time_window,))
-        
-        trades = c.fetchall()
-        if not trades:
-            conn.close()
-            return
-        
-        trade_count = len(trades)
-        pnls = [pnl for (pnl,) in trades]
-        
-        winning_trades = sum(1 for pnl in pnls if pnl > 0)
-        win_rate = (winning_trades / trade_count * 100) if trade_count > 0 else 0.0
-        avg_pnl = sum(pnls) / trade_count if trade_count > 0 else 0.0
-        failure_rate = ((trade_count - winning_trades) / trade_count * 100) if trade_count > 0 else 0.0
-        
-        # Update or insert
-        c.execute("""
-            INSERT INTO time_window_performance 
-            (time_window, trade_count, win_rate, avg_pnl, failure_rate)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(time_window) DO UPDATE SET
-                trade_count = ?,
-                win_rate = ?,
-                avg_pnl = ?,
-                failure_rate = ?,
-                last_updated = CURRENT_TIMESTAMP
-        """, (
-            time_window, trade_count, win_rate, avg_pnl, failure_rate,
-            trade_count, win_rate, avg_pnl, failure_rate
-        ))
-        
-        conn.commit()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                SELECT pnl FROM trade_records 
+                WHERE time_window = ?
+            """, (time_window,))
+
+            trades = c.fetchall()
+            if not trades:
+                return
+
+            trade_count = len(trades)
+            pnls = [pnl for (pnl,) in trades]
+
+            winning_trades = sum(1 for pnl in pnls if pnl > 0)
+            win_rate = (winning_trades / trade_count * 100) if trade_count > 0 else 0.0
+            avg_pnl = sum(pnls) / trade_count if trade_count > 0 else 0.0
+            failure_rate = ((trade_count - winning_trades) / trade_count * 100) if trade_count > 0 else 0.0
+
+            # Update or insert
+            c.execute("""
+                INSERT INTO time_window_performance 
+                (time_window, trade_count, win_rate, avg_pnl, failure_rate)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(time_window) DO UPDATE SET
+                    trade_count = ?,
+                    win_rate = ?,
+                    avg_pnl = ?,
+                    failure_rate = ?,
+                    last_updated = CURRENT_TIMESTAMP
+            """, (
+                time_window, trade_count, win_rate, avg_pnl, failure_rate,
+                trade_count, win_rate, avg_pnl, failure_rate
+            ))
+
+            conn.commit()
         
         logger.debug(
             f"⏰ Time window stats: {time_window} | "
@@ -611,55 +622,53 @@ def update_time_window_stats(time_window: str):
 def update_symbol_stats(symbol: str):
     """Recalculate symbol behavior from trade records."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            SELECT sl_hit, recovered, drawdown FROM trade_records 
-            WHERE symbol = ?
-        """, (symbol,))
-        
-        trades = c.fetchall()
-        if not trades:
-            conn.close()
-            return
-        
-        total_trades = len(trades)
-        sl_hit_count = sum(1 for sl_hit, _, _ in trades if sl_hit)
-        recovered_count = sum(1 for _, recovered, _ in trades if recovered)
-        
-        sl_hit_freq = (sl_hit_count / total_trades * 100) if total_trades > 0 else 0.0
-        recovery_prob = (recovered_count / sl_hit_count * 100) if sl_hit_count > 0 else 0.0
-        
-        drawdowns = [dd for _, _, dd in trades]
-        avg_drawdown = sum(drawdowns) / len(drawdowns) if drawdowns else 0.0
-        
-        # Volatility profile based on drawdown
-        if avg_drawdown > 3.0:
-            volatility_profile = "HIGH"
-        elif avg_drawdown > 1.5:
-            volatility_profile = "NORMAL"
-        else:
-            volatility_profile = "LOW"
-        
-        # Update or insert
-        c.execute("""
-            INSERT INTO symbol_behavior 
-            (symbol, sl_hit_freq, recovery_prob, avg_drawdown, volatility_profile)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(symbol) DO UPDATE SET
-                sl_hit_freq = ?,
-                recovery_prob = ?,
-                avg_drawdown = ?,
-                volatility_profile = ?,
-                last_updated = CURRENT_TIMESTAMP
-        """, (
-            symbol, sl_hit_freq, recovery_prob, avg_drawdown, volatility_profile,
-            sl_hit_freq, recovery_prob, avg_drawdown, volatility_profile
-        ))
-        
-        conn.commit()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                SELECT sl_hit, recovered, drawdown FROM trade_records 
+                WHERE symbol = ?
+            """, (symbol,))
+
+            trades = c.fetchall()
+            if not trades:
+                return
+
+            total_trades = len(trades)
+            sl_hit_count = sum(1 for sl_hit, _, _ in trades if sl_hit)
+            recovered_count = sum(1 for _, recovered, _ in trades if recovered)
+
+            sl_hit_freq = (sl_hit_count / total_trades * 100) if total_trades > 0 else 0.0
+            recovery_prob = (recovered_count / sl_hit_count * 100) if sl_hit_count > 0 else 0.0
+
+            drawdowns = [dd for _, _, dd in trades]
+            avg_drawdown = sum(drawdowns) / len(drawdowns) if drawdowns else 0.0
+
+            # Volatility profile based on drawdown
+            if avg_drawdown > 3.0:
+                volatility_profile = "HIGH"
+            elif avg_drawdown > 1.5:
+                volatility_profile = "NORMAL"
+            else:
+                volatility_profile = "LOW"
+
+            # Update or insert
+            c.execute("""
+                INSERT INTO symbol_behavior 
+                (symbol, sl_hit_freq, recovery_prob, avg_drawdown, volatility_profile)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    sl_hit_freq = ?,
+                    recovery_prob = ?,
+                    avg_drawdown = ?,
+                    volatility_profile = ?,
+                    last_updated = CURRENT_TIMESTAMP
+            """, (
+                symbol, sl_hit_freq, recovery_prob, avg_drawdown, volatility_profile,
+                sl_hit_freq, recovery_prob, avg_drawdown, volatility_profile
+            ))
+
+            conn.commit()
         
         logger.debug(
             f"📈 Symbol stats: {symbol} | "
@@ -680,18 +689,17 @@ def get_signal_stats(signal_name: str) -> dict | None:
     if not _db_available:
         return {}
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            SELECT total_trades, winning_trades, losing_trades, win_rate,
-                   avg_profit, avg_loss, avg_rr, avg_drawdown
-            FROM signal_performance
-            WHERE signal_name = ?
-        """, (signal_name,))
-        
-        row = c.fetchone()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                SELECT total_trades, winning_trades, losing_trades, win_rate,
+                       avg_profit, avg_loss, avg_rr, avg_drawdown
+                FROM signal_performance
+                WHERE signal_name = ?
+            """, (signal_name,))
+
+            row = c.fetchone()
         
         if not row:
             return None
@@ -715,18 +723,17 @@ def get_signal_stats(signal_name: str) -> dict | None:
 def get_all_signal_stats() -> list[dict]:
     """Get all signal statistics."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            SELECT signal_name, total_trades, winning_trades, losing_trades, 
-                   win_rate, avg_profit, avg_loss, avg_rr, avg_drawdown
-            FROM signal_performance
-            ORDER BY total_trades DESC
-        """)
-        
-        rows = c.fetchall()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                SELECT signal_name, total_trades, winning_trades, losing_trades, 
+                       win_rate, avg_profit, avg_loss, avg_rr, avg_drawdown
+                FROM signal_performance
+                ORDER BY total_trades DESC
+            """)
+
+            rows = c.fetchall()
         
         return [
             {
@@ -761,20 +768,19 @@ def _stats_from_pnls(pnls: list[float]) -> dict:
 
 
 def _trade_record_pnls(signal_name: str, since: datetime | None = None) -> list[float]:
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    c = conn.cursor()
-    if since is None:
-        c.execute(
-            "SELECT pnl FROM trade_records WHERE signal_name = ? ORDER BY timestamp DESC",
-            (signal_name,),
-        )
-    else:
-        c.execute(
-            "SELECT pnl FROM trade_records WHERE signal_name = ? AND timestamp >= ? ORDER BY timestamp DESC",
-            (signal_name, since.strftime("%Y-%m-%d %H:%M:%S")),
-        )
-    rows = c.fetchall()
-    conn.close()
+    with _db_conn() as conn:
+        c = conn.cursor()
+        if since is None:
+            c.execute(
+                "SELECT pnl FROM trade_records WHERE signal_name = ? ORDER BY timestamp DESC",
+                (signal_name,),
+            )
+        else:
+            c.execute(
+                "SELECT pnl FROM trade_records WHERE signal_name = ? AND timestamp >= ? ORDER BY timestamp DESC",
+                (signal_name, since.strftime("%Y-%m-%d %H:%M:%S")),
+            )
+        rows = c.fetchall()
     return [float(row[0] or 0.0) for row in rows]
 
 
@@ -873,17 +879,16 @@ def get_signal_execution_policy(
 def get_time_window_stats(time_window: str) -> dict | None:
     """Get performance stats for a specific time window."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            SELECT trade_count, win_rate, avg_pnl, failure_rate
-            FROM time_window_performance
-            WHERE time_window = ?
-        """, (time_window,))
-        
-        row = c.fetchone()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                SELECT trade_count, win_rate, avg_pnl, failure_rate
+                FROM time_window_performance
+                WHERE time_window = ?
+            """, (time_window,))
+
+            row = c.fetchone()
         
         if not row:
             return None
@@ -903,17 +908,16 @@ def get_time_window_stats(time_window: str) -> dict | None:
 def get_all_time_window_stats() -> list[dict]:
     """Get all time window statistics."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            SELECT time_window, trade_count, win_rate, avg_pnl, failure_rate
-            FROM time_window_performance
-            ORDER BY time_window
-        """)
-        
-        rows = c.fetchall()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                SELECT time_window, trade_count, win_rate, avg_pnl, failure_rate
+                FROM time_window_performance
+                ORDER BY time_window
+            """)
+
+            rows = c.fetchall()
         
         return [
             {
@@ -933,17 +937,16 @@ def get_all_time_window_stats() -> list[dict]:
 def get_symbol_stats(symbol: str) -> dict | None:
     """Get behavior stats for a specific symbol."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            SELECT sl_hit_freq, recovery_prob, avg_drawdown, volatility_profile
-            FROM symbol_behavior
-            WHERE symbol = ?
-        """, (symbol,))
-        
-        row = c.fetchone()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                SELECT sl_hit_freq, recovery_prob, avg_drawdown, volatility_profile
+                FROM symbol_behavior
+                WHERE symbol = ?
+            """, (symbol,))
+
+            row = c.fetchone()
         
         if not row:
             return None
@@ -963,17 +966,16 @@ def get_symbol_stats(symbol: str) -> dict | None:
 def get_all_symbol_stats() -> list[dict]:
     """Get all symbol statistics."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("""
-            SELECT symbol, sl_hit_freq, recovery_prob, avg_drawdown, volatility_profile
-            FROM symbol_behavior
-            ORDER BY symbol
-        """)
-        
-        rows = c.fetchall()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("""
+                SELECT symbol, sl_hit_freq, recovery_prob, avg_drawdown, volatility_profile
+                FROM symbol_behavior
+                ORDER BY symbol
+            """)
+
+            rows = c.fetchall()
         
         return [
             {
@@ -1135,45 +1137,44 @@ def reset_adaptive_learning_data(keep_trade_records: bool = True):
         - All other data
     """
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        logger.warning("🗑️ RESETTING ADAPTIVE LEARNING DATA...")
-        
-        # Delete demo/test adaptive statistics
-        c.execute("DELETE FROM signal_performance")
-        signals_deleted = c.rowcount
-        logger.info(f"  ✓ Deleted {signals_deleted} signal performance entries")
-        
-        c.execute("DELETE FROM time_window_performance")
-        windows_deleted = c.rowcount
-        logger.info(f"  ✓ Deleted {windows_deleted} time window entries")
-        
-        c.execute("DELETE FROM symbol_behavior")
-        symbols_deleted = c.rowcount
-        logger.info(f"  ✓ Deleted {symbols_deleted} symbol behavior entries")
-        
-        c.execute("DELETE FROM multiplier_history")
-        mult_hist_deleted = c.rowcount
-        logger.info(f"  ✓ Deleted {mult_hist_deleted} multiplier history entries")
-        
-        c.execute("DELETE FROM multiplier_change_log")
-        change_log_deleted = c.rowcount
-        logger.info(f"  ✓ Deleted {change_log_deleted} change log entries")
-        
-        c.execute("DELETE FROM config_history")
-        config_hist_deleted = c.rowcount
-        logger.info(f"  ✓ Deleted {config_hist_deleted} config history entries")
-        
-        if keep_trade_records:
-            logger.info(f"  ✓ Preserved trade_records for future retraining")
-        else:
-            c.execute("DELETE FROM trade_records")
-            trades_deleted = c.rowcount
-            logger.info(f"  ✓ Deleted {trades_deleted} trade records")
-        
-        conn.commit()
-        conn.close()
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            logger.warning("🗑️ RESETTING ADAPTIVE LEARNING DATA...")
+
+            # Delete demo/test adaptive statistics
+            c.execute("DELETE FROM signal_performance")
+            signals_deleted = c.rowcount
+            logger.info(f"  ✓ Deleted {signals_deleted} signal performance entries")
+
+            c.execute("DELETE FROM time_window_performance")
+            windows_deleted = c.rowcount
+            logger.info(f"  ✓ Deleted {windows_deleted} time window entries")
+
+            c.execute("DELETE FROM symbol_behavior")
+            symbols_deleted = c.rowcount
+            logger.info(f"  ✓ Deleted {symbols_deleted} symbol behavior entries")
+
+            c.execute("DELETE FROM multiplier_history")
+            mult_hist_deleted = c.rowcount
+            logger.info(f"  ✓ Deleted {mult_hist_deleted} multiplier history entries")
+
+            c.execute("DELETE FROM multiplier_change_log")
+            change_log_deleted = c.rowcount
+            logger.info(f"  ✓ Deleted {change_log_deleted} change log entries")
+
+            c.execute("DELETE FROM config_history")
+            config_hist_deleted = c.rowcount
+            logger.info(f"  ✓ Deleted {config_hist_deleted} config history entries")
+
+            if keep_trade_records:
+                logger.info(f"  ✓ Preserved trade_records for future retraining")
+            else:
+                c.execute("DELETE FROM trade_records")
+                trades_deleted = c.rowcount
+                logger.info(f"  ✓ Deleted {trades_deleted} trade records")
+
+            conn.commit()
         
         logger.warning("✅ Adaptive learning data reset complete. System ready for production learning.")
         return True
@@ -1190,23 +1191,21 @@ def reset_adaptive_learning_data(keep_trade_records: bool = True):
 def get_database_summary() -> dict:
     """Get high-level summary of all statistics."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-        
-        c.execute("SELECT COUNT(*) FROM trade_records")
-        total_trades = c.fetchone()[0]
-        
-        c.execute("SELECT COUNT(*) FROM signal_performance")
-        unique_signals = c.fetchone()[0]
-        
-        c.execute("SELECT COUNT(*) FROM time_window_performance")
-        unique_windows = c.fetchone()[0]
-        
-        c.execute("SELECT COUNT(*) FROM symbol_behavior")
-        unique_symbols = c.fetchone()[0]
-        
-        conn.close()
-        
+        with _db_conn() as conn:
+            c = conn.cursor()
+
+            c.execute("SELECT COUNT(*) FROM trade_records")
+            total_trades = c.fetchone()[0]
+
+            c.execute("SELECT COUNT(*) FROM signal_performance")
+            unique_signals = c.fetchone()[0]
+
+            c.execute("SELECT COUNT(*) FROM time_window_performance")
+            unique_windows = c.fetchone()[0]
+
+            c.execute("SELECT COUNT(*) FROM symbol_behavior")
+            unique_symbols = c.fetchone()[0]
+
         return {
             "total_trades_recorded": total_trades,
             "unique_signals": unique_signals,

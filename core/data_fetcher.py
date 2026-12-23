@@ -5,8 +5,10 @@
 #   stores rolling price history for strategy.py
 # ============================================================
 
+import asyncio
 import time
 import logging
+import queue
 import threading
 from datetime import datetime, time as dt_time, timedelta
 from collections import defaultdict, deque
@@ -45,6 +47,16 @@ _reconnect_timer = None
 # (stale) client be ignored, so a killed session can't schedule fresh reconnects.
 _client_epoch = 0
 
+_sfeed_lock = threading.Lock()
+_sfeed_loop = None
+_sfeed_ws = None
+_sfeed_stop_event = None
+_sfeed_thread = None
+
+_quotes_fallback_lock = threading.Lock()
+_quotes_fallback_stop: threading.Event | None = None
+_quotes_fallback_thread: threading.Thread | None = None
+
 
 # ── In-Memory Storage ────────────────────────────────────────
 # Latest raw tick per symbol
@@ -69,6 +81,47 @@ _lock = threading.Lock()
 _tick_counts: dict[str, int] = defaultdict(int)
 _last_tick_log: float = 0.0
 _last_stats_publish: float = 0.0
+_market_state_date = None
+
+# Single background daemon writer for SQLite candles + throttled feed_stats JSON
+_writer_queue: "queue.Queue[tuple[str, dict]]" = queue.Queue(maxsize=2000)
+_writer_started: bool = False
+_writer_start_lock = threading.Lock()
+
+
+def _writer_worker():
+    while True:
+        item = _writer_queue.get()
+        try:
+            kind, payload = item
+            if kind == "candle":
+                from core.state_manager import save_historical_candle
+                save_historical_candle(**payload)
+            elif kind == "stats":
+                atomic_write_json(FEED_STATS_PATH, payload, label="feed stats", log=logger)
+        except Exception as e:
+            logger.error("Feed background writer error (%s): %s", item[0] if item else "unknown", e)
+        finally:
+            _writer_queue.task_done()
+
+
+def _ensure_writer_started():
+    global _writer_started
+    if _writer_started:
+        return
+    with _writer_start_lock:
+        if not _writer_started:
+            t = threading.Thread(target=_writer_worker, name="alcosoft-feed-writer", daemon=True)
+            t.start()
+            _writer_started = True
+
+
+def _enqueue_candle_persist(payload: dict):
+    _ensure_writer_started()
+    try:
+        _writer_queue.put_nowait(("candle", payload))
+    except queue.Full:
+        logger.warning("Feed writer queue full — dropping candle persist for %s", payload.get("symbol"))
 
 
 def _feed_stats_snapshot_locked() -> dict:
@@ -79,6 +132,7 @@ def _feed_stats_snapshot_locked() -> dict:
         "symbols_with_ticks": list(_latest_tick.keys()),
         "tick_counts": tick_counts,
         "tick_total": sum(tick_counts.values()),
+        "last_tick_ts": _last_tick_timestamp,
         "candle_counts": {
             s: len(_candle_history[s]) + (1 if s in _current_candle else 0)
             for s in _subscribed_symbols
@@ -93,8 +147,16 @@ def _publish_feed_stats(force: bool = False):
         return
     with _lock:
         snapshot = _feed_stats_snapshot_locked()
-    if atomic_write_json(FEED_STATS_PATH, snapshot, label="feed stats", log=logger):
-        _last_stats_publish = now
+    if force:
+        if atomic_write_json(FEED_STATS_PATH, snapshot, label="feed stats", log=logger):
+            _last_stats_publish = now
+    else:
+        _ensure_writer_started()
+        try:
+            _writer_queue.put_nowait(("stats", snapshot))
+            _last_stats_publish = now
+        except queue.Full:
+            pass
 
 
 def get_feed_stats() -> dict:
@@ -103,13 +165,74 @@ def get_feed_stats() -> dict:
         return _feed_stats_snapshot_locked()
 
 
+def get_last_tick_age_seconds() -> float | None:
+    """Seconds since last WebSocket tick arrived, or None if no tick received today."""
+    ts = _last_tick_timestamp
+    if ts <= 0:
+        return None
+    return max(0.0, time.time() - ts)
+
+
+def reset_daily_market_state():
+    """Clear prior-day ticks/candles/counts cleanly before market open."""
+    global _last_tick_log, _last_stats_publish, _last_tick_timestamp, _reconnect_attempts, _market_state_date
+    with _lock:
+        _latest_tick.clear()
+        _candle_history.clear()
+        _current_candle.clear()
+        _tick_counts.clear()
+        _last_tick_log = 0.0
+        _last_stats_publish = 0.0
+        _last_tick_timestamp = 0.0
+        _reconnect_attempts = 0
+        _market_state_date = datetime.now().date()
+    _publish_feed_stats(force=True)
+    logger.info("🧹 [DataFetcher] Cleared daily in-memory tick & candle caches.")
+
+
+def finalize_open_candles():
+    """Flush any still-forming today candles (e.g. 15:25 close) into history & SQLite at EOD."""
+    today_prefix = datetime.now().strftime("%Y-%m-%d")
+    closed = []
+    with _lock:
+        for sym in list(_current_candle.keys()):
+            candle = _current_candle.pop(sym)
+            if not str(candle.get("bucket", "")).startswith(today_prefix):
+                continue
+            if candle.get("end_ttq", 0) > 0 and candle.get("start_ttq", 0) > 0:
+                candle["volume"] = max(0.0, candle["end_ttq"] - candle["start_ttq"])
+            else:
+                candle["volume"] = 0.0
+            _candle_history[sym].append(candle)
+            closed.append((sym, candle))
+    for sym, candle in closed:
+        logger.info(
+            f"🕯️ EOD Candle finalized: {sym} | {candle['bucket']} | "
+            f"O:{candle['open']:.2f} H:{candle['high']:.2f} L:{candle['low']:.2f} C:{candle['close']:.2f}"
+        )
+        _enqueue_candle_persist({
+            "symbol": sym,
+            "timeframe": "5m",
+            "bucket_time": f"{candle['bucket']}:00",
+            "open_price": candle["open"],
+            "high_price": candle["high"],
+            "low_price": candle["low"],
+            "close_price": candle["close"],
+            "volume": candle["volume"],
+        })
+    if closed:
+        _publish_feed_stats(force=True)
+
+
 # ── WebSocket Callbacks ──────────────────────────────────────
-def _on_message(message):
+def _on_message(message, epoch=None):
     """
     Called every time a price tick arrives from Kotak WebSocket.
     NeoAPI wraps live ticks as {"type": "stock_feed", "data": [ {...}, ... ]}.
     """
     global _reconnect_attempts, _last_tick_log
+    if epoch is not None and epoch != _client_epoch:
+        return
     _reconnect_attempts = 0
     _reset_keepalive()
     try:
@@ -209,6 +332,8 @@ def _process_tick(tick: dict):
     _tick_counts[symbol] += 1
 
     now = datetime.now()
+    if _market_state_date is not None and now.date() != _market_state_date:
+        reset_daily_market_state()
 
     with _lock:
         # Update latest tick
@@ -219,11 +344,8 @@ def _process_tick(tick: dict):
             "timestamp": now.isoformat(),
         }
 
-        # Build OHLCV candle (use tick OHLC when Kotak sends them)
-        tick_high = _parse_float(tick.get("h") or tick.get("high"))
-        tick_low  = _parse_float(tick.get("lo") or tick.get("low") or tick.get("l"))
-        tick_open = _parse_float(tick.get("op") or tick.get("open"))
-        _build_candle(symbol, ltp, volume, now, tick_open, tick_high, tick_low)
+        # Build OHLCV candle strictly from tick LTP (day cumulative H/L on quotes contaminate 5m highs/lows)
+        _build_candle(symbol, ltp, volume, now)
 
     _publish_feed_stats()
 
@@ -268,37 +390,26 @@ def _build_candle(
 
         # New 5-min period started — save completed candle to history
         _candle_history[symbol].append(candle)
-        # ➕ ye line daalo
         logger.info(f"🕯️ Candle closed: {symbol} | {candle['bucket']} | O:{candle['open']:.2f} H:{candle['high']:.2f} L:{candle['low']:.2f} C:{candle['close']:.2f} V:{candle['volume']}")
 
-        # FX10: Passively persist finalized candle to SQLite
-        try:
-            from core.state_manager import save_historical_candle
-            save_historical_candle(
-                symbol=symbol,
-                timeframe="5m",
-                bucket_time=f"{candle['bucket']}:00",
-                open_price=candle["open"],
-                high_price=candle["high"],
-                low_price=candle["low"],
-                close_price=candle["close"],
-                volume=candle["volume"]
-            )
-        except Exception as e:
-            logger.error(f"Failed to trigger FX10 SQLite persist for {symbol}: {e}")
+        # FX10: Persist finalized candle via background writer queue (non-blocking)
+        _enqueue_candle_persist({
+            "symbol": symbol,
+            "timeframe": "5m",
+            "bucket_time": f"{candle['bucket']}:00",
+            "open_price": candle["open"],
+            "high_price": candle["high"],
+            "low_price": candle["low"],
+            "close_price": candle["close"],
+            "volume": candle["volume"],
+        })
 
         # Start fresh candle
         _current_candle[symbol] = _new_candle(bucket_key, ltp, volume)
     else:
-        # Update current candle
-        highs = [candle["high"], ltp]
-        lows  = [candle["low"], ltp]
-        if tick_high > 0:
-            highs.append(tick_high)
-        if tick_low > 0:
-            lows.append(tick_low)
-        candle["high"]   = max(highs)
-        candle["low"]    = min(lows)
+        # Update current candle solely from live LTP ticks
+        candle["high"]   = max(candle["high"], ltp)
+        candle["low"]    = min(candle["low"], ltp)
         candle["close"]  = ltp
         
         # TTQ Volume Updates (Handle partial updates)
@@ -416,7 +527,7 @@ def _on_error(error, epoch=None):
         _reconnect_attempts + 1,
         exc_info=not isinstance(error, str),
     )
-    if _subscribed_symbols:
+    if _subscribed_symbols and not (_reconnect_timer and _reconnect_timer.is_alive()):
         _schedule_reconnect()
 
 
@@ -493,10 +604,27 @@ def get_latest_tick(symbol: str) -> dict | None:
 
 
 def get_forming_open(symbol: str) -> float | None:
-    """Returns the open price of the currently forming candle, or None if no tick received yet."""
+    """Returns the open price of today's currently forming candle, or None if stale/missing."""
+    today_prefix = datetime.now().strftime("%Y-%m-%d")
     with _lock:
         candle = _current_candle.get(symbol)
-        return candle["open"] if candle else None
+        if not candle or not str(candle.get("bucket", "")).startswith(today_prefix):
+            return None
+        return candle["open"]
+
+
+def get_today_open(symbol: str) -> float | None:
+    """Returns today's 09:15+ opening tick price (from earliest today candle or forming candle)."""
+    today_prefix = datetime.now().strftime("%Y-%m-%d")
+    with _lock:
+        for candle in _candle_history.get(symbol, ()):
+            bucket = str(candle.get("bucket", ""))
+            if bucket.startswith(today_prefix):
+                return candle["open"]
+        current = _current_candle.get(symbol)
+        if current and str(current.get("bucket", "")).startswith(today_prefix):
+            return current["open"]
+        return None
 
 
 def get_candle_history(symbol: str, include_current: bool = True) -> list[dict]:
@@ -772,6 +900,276 @@ def _is_valid_equity_entry(symbol: str, entry: dict) -> bool:
     return not any(trading.endswith(s) for s in bad_suffixes)
 
 
+def _sfeed_msg_to_tick(msg) -> dict | None:
+    """Normalize kotakneoapi v3 SFeedScrip / SFeedScripLite objects into canonical tick dicts."""
+    if isinstance(msg, dict):
+        return msg
+    msg_type = getattr(msg, "type", None)
+    if msg_type not in ("scrip", "scrip_lite"):
+        return None
+    token = getattr(msg, "instrument_token", None)
+    ltp = getattr(msg, "last_traded_price", None)
+    if not token or not ltp:
+        return None
+    return {
+        "tk": str(token),
+        "ltp": float(ltp),
+        "v": float(getattr(msg, "volume_traded_today", 0.0) or 0.0),
+        "o": float(getattr(msg, "open_price", 0.0) or 0.0),
+        "c": float(getattr(msg, "close_price", 0.0) or 0.0),
+    }
+
+
+def _quotes_row_to_tick(row: dict) -> dict | None:
+    """Normalize Kotak REST quotes() item into canonical LTP + TTQ tick dict."""
+    if not isinstance(row, dict):
+        return None
+    token = row.get("exchange_token") or row.get("instrument_token") or row.get("tk")
+    ltp = _parse_float(row.get("ltp") or row.get("last_traded_price"))
+    if not token or ltp <= 0:
+        return None
+    ohlc = row.get("ohlc") if isinstance(row.get("ohlc"), dict) else {}
+    return {
+        "tk": str(token),
+        "ltp": ltp,
+        "v": _parse_float(row.get("last_volume") or row.get("v") or row.get("volume")),
+        "o": _parse_float(ohlc.get("open")),
+        "c": _parse_float(ohlc.get("close")),
+    }
+
+
+def _poll_quotes_once(client, instrument_tokens: list[dict], epoch: int) -> int:
+    """Fetch a single REST quotes snapshot for up to 50 tokens per batch and feed _on_message."""
+    if not instrument_tokens or not hasattr(client, "quotes"):
+        return 0
+    ticks: list[dict] = []
+    for i in range(0, len(instrument_tokens), 49):
+        batch = instrument_tokens[i:i + 49]
+        res = client.quotes(instrument_tokens=batch, quote_type="all")
+        rows = res.get("data", []) if isinstance(res, dict) else res
+        if isinstance(rows, list):
+            for row in rows:
+                t = _quotes_row_to_tick(row)
+                if t is not None:
+                    ticks.append(t)
+    if ticks:
+        _on_message(ticks, epoch)
+    return len(ticks)
+
+
+def _stop_quotes_fallback():
+    global _quotes_fallback_stop, _quotes_fallback_thread
+    with _quotes_fallback_lock:
+        stop_ev = _quotes_fallback_stop
+        thr = _quotes_fallback_thread
+        _quotes_fallback_stop = None
+        _quotes_fallback_thread = None
+    if stop_ev is not None:
+        stop_ev.set()
+    if thr is not None and thr is not threading.current_thread() and thr.is_alive():
+        try:
+            thr.join(timeout=3.0)
+        except Exception:
+            pass
+
+
+def _start_quotes_fallback(client, instrument_tokens: list[dict], epoch: int):
+    """Backup Kotak REST quotes(all) poller if SFeedWebSocket fails or disconnects during market hours."""
+    global _quotes_fallback_stop, _quotes_fallback_thread
+    _stop_quotes_fallback()
+    stop_ev = threading.Event()
+
+    def _poller():
+        logger.warning("⚠️ SFeed unavailable — activating Kotak REST quotes fallback (%d symbols).", len(instrument_tokens))
+        while not stop_ev.is_set() and epoch == _client_epoch:
+            if not _is_market_open():
+                break
+            try:
+                _poll_quotes_once(client, instrument_tokens, epoch)
+            except Exception as exc:
+                logger.warning("Quotes fallback poll error: %s", exc)
+            stop_ev.wait(3.0)
+        logger.info("Quotes fallback poller exited cleanly.")
+
+    thr = threading.Thread(target=_poller, name=f"alcosoft-quotes-fallback-{epoch}", daemon=True)
+    with _quotes_fallback_lock:
+        _quotes_fallback_stop = stop_ev
+        _quotes_fallback_thread = thr
+    thr.start()
+
+
+def _close_client_websocket(client):
+    """Explicitly close & join any old SFeedWebSocket/NeoWebSocket threads to prevent leaks."""
+    global _sfeed_loop, _sfeed_ws, _sfeed_stop_event, _sfeed_thread
+    _stop_quotes_fallback()
+
+    with _sfeed_lock:
+        loop = _sfeed_loop
+        ws = _sfeed_ws
+        stop_ev = _sfeed_stop_event
+        thr = _sfeed_thread
+        _sfeed_loop = None
+        _sfeed_ws = None
+        _sfeed_stop_event = None
+        _sfeed_thread = None
+
+    if loop is not None and not loop.is_closed():
+        try:
+            async def _safe_close():
+                if stop_ev is not None:
+                    stop_ev.set()
+                if ws is not None:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+
+            loop.call_soon_threadsafe(lambda: asyncio.create_task(_safe_close()))
+        except Exception:
+            pass
+    if thr is not None and thr is not threading.current_thread() and thr.is_alive():
+        try:
+            thr.join(timeout=5.0)
+        except Exception:
+            pass
+
+    if client is None:
+        return
+    try:
+        ws_obj = getattr(client, "NeoWebSocket", None)
+        if not ws_obj:
+            return
+        for attr in ("hsWebsocket", "hsiWebsocket"):
+            sock = getattr(ws_obj, attr, None)
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        current_thr = threading.current_thread()
+        for thr_attr in ("hsw_thread", "hsi_thread"):
+            t = getattr(ws_obj, thr_attr, None)
+            if t is not None and t is not current_thr and t.is_alive():
+                try:
+                    t.join(timeout=5.0)
+                except Exception:
+                    pass
+        try:
+            client.NeoWebSocket = None
+        except Exception:
+            pass
+    except Exception as e:
+        logger.debug("WebSocket cleanup error (non-fatal): %s", e)
+
+
+def _start_sfeed_stream(client, instrument_tokens: list[dict], my_epoch: int):
+    """Run kotakneoapi v3 SFeedWebSocket on a dedicated managed asyncio daemon thread."""
+    global _sfeed_loop, _sfeed_ws, _sfeed_stop_event, _sfeed_thread
+    from neo_api_client.websocket.feed.models import WsToken
+
+    ws_tokens = [
+        WsToken(t.get("exchange_segment", "nse_cm"), str(t["instrument_token"]))
+        for t in instrument_tokens
+    ]
+    ready_evt = threading.Event()
+    err_box: dict[str, Exception | None] = {"error": None}
+
+    def _runner():
+        global _sfeed_ws
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        stop_ev = asyncio.Event()
+        with _sfeed_lock:
+            _sfeed_loop = loop
+            _sfeed_stop_event = stop_ev
+
+        async def _consume():
+            global _sfeed_ws
+            ws = client.create_websocket(
+                max_reconnect_attempts=5,
+                reconnect_delay=5,
+                ping_interval=20,
+            )
+            with _sfeed_lock:
+                _sfeed_ws = ws
+
+            async def _watch_stop():
+                await stop_ev.wait()
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+
+            watcher = asyncio.create_task(_watch_stop())
+            try:
+                async with ws:
+                    await ws.subscribe_scrips(ws_tokens)
+                    _on_open(f"Kotak SFeed connected ({len(ws_tokens)} symbols)", my_epoch)
+                    ready_evt.set()
+                    async for msg in ws:
+                        if stop_ev.is_set() or my_epoch != _client_epoch:
+                            break
+                        tick = _sfeed_msg_to_tick(msg)
+                        if tick is not None:
+                            _stop_quotes_fallback()
+                            _on_message([tick], my_epoch)
+            finally:
+                watcher.cancel()
+                try:
+                    await watcher
+                except asyncio.CancelledError:
+                    pass
+                with _sfeed_lock:
+                    if _sfeed_ws is ws:
+                        _sfeed_ws = None
+
+        try:
+            loop.run_until_complete(_consume())
+            if not stop_ev.is_set() and my_epoch == _client_epoch and _subscribed_symbols:
+                _on_close("SFeed stream ended", my_epoch)
+        except Exception as exc:
+            if not stop_ev.is_set() and my_epoch == _client_epoch:
+                err_box["error"] = exc
+                ready_evt.set()
+                _on_error(exc, my_epoch)
+        finally:
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.close()
+            except Exception:
+                pass
+            with _sfeed_lock:
+                if _sfeed_loop is loop:
+                    _sfeed_loop = None
+                    _sfeed_stop_event = None
+                    _sfeed_thread = None
+
+    thr = threading.Thread(target=_runner, name=f"alcosoft-sfeed-{my_epoch}", daemon=True)
+    with _sfeed_lock:
+        _sfeed_thread = thr
+    thr.start()
+
+    ready_evt.wait(timeout=15.0)
+    if err_box["error"] is not None:
+        if _is_market_open():
+            _start_quotes_fallback(client, instrument_tokens, my_epoch)
+        raise err_box["error"]
+    if not ready_evt.is_set():
+        logger.warning("SFeed handshake timed out (>15s); starting quotes fallback.")
+        if _is_market_open():
+            _start_quotes_fallback(client, instrument_tokens, my_epoch)
+    elif _is_market_open():
+        try:
+            seeded = _poll_quotes_once(client, instrument_tokens, my_epoch)
+            logger.info("📡 Seeded initial quotes snapshot for %d/%d symbols.", seeded, len(instrument_tokens))
+        except Exception as exc:
+            logger.debug("Initial quotes seed skipped: %s", exc)
+
+
 # ── Startup: Subscribe to Live Feed ──────────────────────────
 def start_live_feed(symbols: list[str], _is_reconnect: bool = False):
     """
@@ -785,13 +1183,13 @@ def start_live_feed(symbols: list[str], _is_reconnect: bool = False):
     On initial startup (_is_reconnect=False), the counter is reset here
     because no reconnect sequence is in progress.
     """
-    global _active_client, _subscribed_symbols, _reconnect_attempts, _tick_counts, _client_epoch
+    global _active_client, _subscribed_symbols, _reconnect_attempts, _tick_counts, _client_epoch, _reconnect_timer
 
-    # Fix D: serialize ALL connect/subscribe sequences (timer reconnects, the direct
-    # restart_live_feed path from force_reconnect, and initial startup) behind the
-    # single reentrant connection mutex, so concurrent/duplicate WebSocket
-    # connections can never be opened.
     with _reconnect_lock:
+        if _reconnect_timer:
+            _reconnect_timer.cancel()
+            _reconnect_timer = None
+
         symbols = list(dict.fromkeys(symbols))  # dedupe, preserve order
         logger.info(f"Starting live feed for {len(symbols)} symbols: {symbols}")
         _tick_counts.clear()
@@ -799,29 +1197,28 @@ def start_live_feed(symbols: list[str], _is_reconnect: bool = False):
         from core.kotak_client import get_client
         client = get_client()
 
-        # Fix D: bump the client epoch and bind epoch-aware callbacks. Any callback
-        # fired by a previously-bound (now stale) client will no-op instead of
-        # scheduling a reconnect.
+        # Bump epoch FIRST so old client's close callback during cleanup is ignored
         _client_epoch += 1
         my_epoch = _client_epoch
 
-        # R3: guard shared NeoAPI client + subscription-state mutations.
         with _lock:
+            old_client = _active_client
             _active_client = client
 
-            # Register WebSocket callbacks (epoch-tagged via closures)
-            client.on_message = _on_message
+            # Register epoch-tagged WebSocket callbacks
+            client.on_message = lambda m: _on_message(m, my_epoch)
             client.on_open    = lambda m: _on_open(m, my_epoch)
             client.on_close   = lambda m: _on_close(m, my_epoch)
             client.on_error   = lambda e: _on_error(e, my_epoch)
 
             _subscribed_symbols = symbols.copy()
 
-        # F006 FIX: Only reset the reconnect counter on initial startup.
-        # During a reconnect sequence (_is_reconnect=True), _do_reconnect() owns
-        # the counter. Resetting it here would erase the attempt count before the
-        # exception handler in _do_reconnect() can check it against _max_reconnect,
-        # making the feed-death alert unreachable.
+        if old_client is not None and old_client is not client:
+            _close_client_websocket(old_client)
+        elif old_client is client:
+            # Close existing NeoWebSocket socket before re-subscribing to prevent duplicate hsw_threads
+            _close_client_websocket(client)
+
         if not _is_reconnect:
             _reconnect_attempts = 0
 
@@ -831,15 +1228,20 @@ def start_live_feed(symbols: list[str], _is_reconnect: bool = False):
         if not instrument_tokens:
             logger.error("No instrument tokens resolved. Cannot start feed.")
             _publish_feed_stats(force=True)
+            if _is_reconnect:
+                raise RuntimeError("No instrument tokens resolved during reconnect")
             return
 
         logger.info(f"Subscribing to {len(instrument_tokens)} instruments...")
         try:
-            client.subscribe(
-                instrument_tokens=instrument_tokens,
-                isIndex=False,
-                isDepth=False,
-            )
+            if hasattr(client, "create_websocket"):
+                _start_sfeed_stream(client, instrument_tokens, my_epoch)
+            else:
+                client.subscribe(
+                    instrument_tokens=instrument_tokens,
+                    isIndex=False,
+                    isDepth=False,
+                )
             logger.info(f"✅ Subscribed to live feed: {[t['instrument_token'] for t in instrument_tokens]}")
 
             _publish_feed_stats(force=True)
@@ -892,29 +1294,38 @@ def restart_live_feed():
 
 
 
-def stop_live_feed(symbols: list[str]):
-    global _active_client, _subscribed_symbols, _reconnect_timer
-    if _reconnect_timer:
-        _reconnect_timer.cancel()
-        _reconnect_timer = None
-    # R3: guard shared subscription-state mutation.
-    with _lock:
-        _subscribed_symbols = []
+def stop_live_feed(symbols: list[str] | None = None):
+    global _active_client, _subscribed_symbols, _reconnect_timer, _client_epoch
+    with _reconnect_lock:
+        _client_epoch += 1
+        if _reconnect_timer:
+            _reconnect_timer.cancel()
+            _reconnect_timer = None
+        with _lock:
+            syms = list(symbols) if symbols else list(_subscribed_symbols)
+            _subscribed_symbols = []
+            client = _active_client
+            _active_client = None
+
     _publish_feed_stats(force=True)
 
-    if _active_client is None:        
+    if client is None:
         logger.warning("No active client to unsubscribe from.")
         logger.info("Live feed stopped.")
         return
 
-    instrument_tokens = resolve_instrument_tokens(symbols)
-    if instrument_tokens:
-        _active_client.un_subscribe(
-            instrument_tokens=instrument_tokens,
-            isIndex=False,
-            isDepth=False,
-        )
-    # R3: guard shared NeoAPI client-reference mutation.
-    with _lock:
-        _active_client = None
+    try:
+        if syms and not hasattr(client, "create_websocket"):
+            instrument_tokens = resolve_instrument_tokens(syms)
+            if instrument_tokens:
+                client.un_subscribe(
+                    instrument_tokens=instrument_tokens,
+                    isIndex=False,
+                    isDepth=False,
+                )
+    except Exception as e:
+        logger.debug("WebSocket unsubscribe error on stop (non-fatal): %s", e)
+    finally:
+        _close_client_websocket(client)
+
     logger.info("Live feed stopped.")

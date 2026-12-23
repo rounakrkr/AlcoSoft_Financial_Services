@@ -8,6 +8,7 @@
 #   IMPORTANT: This is RESEARCH ONLY — agents do NOT place trades.
 # ============================================================
 
+import contextlib
 import json
 import logging
 import os
@@ -24,6 +25,19 @@ COGNITION_DIR.mkdir(parents=True, exist_ok=True)
 # P3-9: anchor to project root so engine & dashboard resolve the SAME db file
 # regardless of the process working directory.
 DB_PATH = str(Path(__file__).resolve().parent.parent / "data" / "alcosoft.db")
+
+
+@contextlib.contextmanager
+def _db_conn(row_factory=None):
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        if row_factory is not None:
+            conn.row_factory = row_factory
+        yield conn
+    finally:
+        conn.close()
 
 # ════════════════════════════════════════════════════════════
 #   COGNITION DATA MODELS
@@ -84,69 +98,71 @@ class CognitionCycle:
 def _init_cognition_db():
     """Initialize cognition tables if they don't exist."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
+        with _db_conn() as conn:
+            c = conn.cursor()
 
-        # Cognition cycles — each agent observation
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS cognition_cycles (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                date TEXT NOT NULL,
-                agent TEXT NOT NULL,
-                cycle_num INTEGER NOT NULL,
-                data JSON NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+            # Cognition cycles — each agent observation
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS cognition_cycles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    cycle_num INTEGER NOT NULL,
+                    data JSON NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-        # Hypotheses — predictions and assumptions
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS cognition_hypotheses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                date TEXT NOT NULL,
-                hypothesis TEXT NOT NULL,
-                confidence REAL,
-                status TEXT DEFAULT 'active',
-                resolution TEXT,
-                resolved_at TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+            # Hypotheses — predictions and assumptions
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS cognition_hypotheses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    hypothesis TEXT NOT NULL,
+                    confidence REAL,
+                    status TEXT DEFAULT 'active',
+                    resolution TEXT,
+                    resolved_at TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-        # Reviews — outcome tracking
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS cognition_reviews (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp TEXT NOT NULL,
-                date TEXT NOT NULL,
-                prediction_id TEXT,
-                result TEXT,
-                analysis TEXT,
-                agent TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+            # Reviews — outcome tracking
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS cognition_reviews (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    prediction_id TEXT,
+                    result TEXT,
+                    analysis TEXT,
+                    agent TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-        # Daily reflections — end-of-day cognition summary
-        c.execute("""
-            CREATE TABLE IF NOT EXISTS cognition_daily_reflections (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                date TEXT UNIQUE NOT NULL,
-                cognition_summary TEXT,
-                strongest_patterns TEXT,
-                failed_assumptions TEXT,
-                regime_behavior TEXT,
-                unexpected_anomalies TEXT,
-                next_day_watch_themes TEXT,
-                unresolved_questions TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+            # Daily reflections — end-of-day cognition summary
+            c.execute("""
+                CREATE TABLE IF NOT EXISTS cognition_daily_reflections (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date TEXT UNIQUE NOT NULL,
+                    cognition_summary TEXT,
+                    strongest_patterns TEXT,
+                    failed_assumptions TEXT,
+                    regime_behavior TEXT,
+                    unexpected_anomalies TEXT,
+                    next_day_watch_themes TEXT,
+                    unresolved_questions TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-        conn.commit()
-        conn.close()
+            c.execute("CREATE INDEX IF NOT EXISTS idx_cog_cycles_date_ts ON cognition_cycles(date, timestamp)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_cog_hypo_status ON cognition_hypotheses(status, confidence)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_cog_reviews_date_ts ON cognition_reviews(date, timestamp)")
+            conn.commit()
         logger.debug("Cognition database initialized")
 
     except Exception as e:
@@ -156,23 +172,19 @@ def _init_cognition_db():
 def save_cognition_cycle(cycle: CognitionCycle):
     """Save a single agent observation cycle."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-
         today = date.today().isoformat()
-        c.execute("""
-            INSERT INTO cognition_cycles (timestamp, date, agent, cycle_num, data)
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            cycle.timestamp,
-            today,
-            cycle.agent,
-            cycle.cycle_num,
-            json.dumps(cycle.to_json())
-        ))
-
-        conn.commit()
-        conn.close()
+        with _db_conn() as conn:
+            conn.execute("""
+                INSERT INTO cognition_cycles (timestamp, date, agent, cycle_num, data)
+                VALUES (?, ?, ?, ?, ?)
+            """, (
+                cycle.timestamp,
+                today,
+                cycle.agent,
+                cycle.cycle_num,
+                json.dumps(cycle.to_json())
+            ))
+            conn.commit()
 
         logger.debug(f"Saved cognition cycle: {cycle.agent} #{cycle.cycle_num}")
 
@@ -183,20 +195,15 @@ def save_cognition_cycle(cycle: CognitionCycle):
 def load_today_cognition_cycles() -> list[CognitionCycle]:
     """Load all cognition cycles from today."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-
         today = date.today().isoformat()
-        rows = c.execute("""
-            SELECT data FROM cognition_cycles
-            WHERE date = ?
-            ORDER BY timestamp ASC
-        """, (today,)).fetchall()
+        with _db_conn() as conn:
+            rows = conn.execute("""
+                SELECT data FROM cognition_cycles
+                WHERE date = ?
+                ORDER BY timestamp ASC
+            """, (today,)).fetchall()
 
-        conn.close()
-
-        cycles = [CognitionCycle.from_json(json.loads(r[0])) for r in rows]
-        return cycles
+        return [CognitionCycle.from_json(json.loads(r[0])) for r in rows]
 
     except Exception as e:
         logger.warning(f"Failed to load today's cognition cycles: {e}")
@@ -206,16 +213,12 @@ def load_today_cognition_cycles() -> list[CognitionCycle]:
 def load_recent_cognition_cycles(limit: int = 20) -> list[CognitionCycle]:
     """Load recent cognition cycles (default last 20)."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-
-        rows = c.execute("""
-            SELECT data FROM cognition_cycles
-            ORDER BY timestamp DESC
-            LIMIT ?
-        """, (limit,)).fetchall()
-
-        conn.close()
+        with _db_conn() as conn:
+            rows = conn.execute("""
+                SELECT data FROM cognition_cycles
+                ORDER BY timestamp DESC
+                LIMIT ?
+            """, (limit,)).fetchall()
 
         cycles = [CognitionCycle.from_json(json.loads(r[0])) for r in rows]
         return list(reversed(cycles))  # Return in chronological order
@@ -297,22 +300,18 @@ def build_market_snapshot() -> dict:
 def save_hypothesis(hypothesis: str, confidence: float, agent: str):
     """Save a hypothesis for future tracking."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-
         today = date.today().isoformat()
-        c.execute("""
-            INSERT INTO cognition_hypotheses (timestamp, date, hypothesis, confidence, status)
-            VALUES (?, ?, ?, ?, 'active')
-        """, (
-            datetime.now().isoformat(),
-            today,
-            hypothesis,
-            confidence
-        ))
-
-        conn.commit()
-        conn.close()
+        with _db_conn() as conn:
+            conn.execute("""
+                INSERT INTO cognition_hypotheses (timestamp, date, hypothesis, confidence, status)
+                VALUES (?, ?, ?, ?, 'active')
+            """, (
+                datetime.now().isoformat(),
+                today,
+                hypothesis,
+                confidence
+            ))
+            conn.commit()
 
         logger.debug(f"Hypothesis saved by {agent}: {hypothesis[:50]}...")
 
@@ -323,17 +322,12 @@ def save_hypothesis(hypothesis: str, confidence: float, agent: str):
 def get_unresolved_hypotheses() -> list:
     """Get all active hypotheses."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        conn.row_factory = sqlite3.Row
-        c = conn.cursor()
-
-        rows = c.execute("""
-            SELECT * FROM cognition_hypotheses
-            WHERE status = 'active'
-            ORDER BY confidence DESC
-        """).fetchall()
-
-        conn.close()
+        with _db_conn(row_factory=sqlite3.Row) as conn:
+            rows = conn.execute("""
+                SELECT * FROM cognition_hypotheses
+                WHERE status = 'active'
+                ORDER BY confidence DESC
+            """).fetchall()
         return [dict(r) for r in rows]
 
     except Exception as e:
@@ -344,24 +338,20 @@ def get_unresolved_hypotheses() -> list:
 def save_prediction_review(prediction_id: str, result: str, analysis: str, agent: str):
     """Track outcome of a prediction."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-
         today = date.today().isoformat()
-        c.execute("""
-            INSERT INTO cognition_reviews (timestamp, date, prediction_id, result, analysis, agent)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            datetime.now().isoformat(),
-            today,
-            prediction_id,
-            result,
-            analysis,
-            agent
-        ))
-
-        conn.commit()
-        conn.close()
+        with _db_conn() as conn:
+            conn.execute("""
+                INSERT INTO cognition_reviews (timestamp, date, prediction_id, result, analysis, agent)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                datetime.now().isoformat(),
+                today,
+                prediction_id,
+                result,
+                analysis,
+                agent
+            ))
+            conn.commit()
 
         logger.debug(f"Prediction review saved: {prediction_id} → {result}")
 
@@ -372,18 +362,13 @@ def save_prediction_review(prediction_id: str, result: str, analysis: str, agent
 def get_today_prediction_reviews() -> list:
     """Get all prediction reviews from today."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        conn.row_factory = sqlite3.Row
-        c = conn.cursor()
-
         today = date.today().isoformat()
-        rows = c.execute("""
-            SELECT * FROM cognition_reviews
-            WHERE date = ?
-            ORDER BY timestamp ASC
-        """, (today,)).fetchall()
-
-        conn.close()
+        with _db_conn(row_factory=sqlite3.Row) as conn:
+            rows = conn.execute("""
+                SELECT * FROM cognition_reviews
+                WHERE date = ?
+                ORDER BY timestamp ASC
+            """, (today,)).fetchall()
         return [dict(r) for r in rows]
 
     except Exception as e:
@@ -401,27 +386,19 @@ def compress_cognition_memory(keep_cycles: int = 20):
     Summarize older cycles into meta-observations.
     """
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-
-        # Get total cycle count
-        total = c.execute("SELECT COUNT(*) FROM cognition_cycles").fetchone()[0]
-
-        if total > keep_cycles:
-            # Delete oldest entries beyond limit
-            c.execute("""
-                DELETE FROM cognition_cycles
-                WHERE id NOT IN (
-                    SELECT id FROM cognition_cycles
-                    ORDER BY timestamp DESC
-                    LIMIT ?
-                )
-            """, (keep_cycles,))
-
-            conn.commit()
-            logger.info(f"Compressed cognition memory: kept {keep_cycles} cycles")
-
-        conn.close()
+        with _db_conn() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM cognition_cycles").fetchone()[0]
+            if total > keep_cycles:
+                conn.execute("""
+                    DELETE FROM cognition_cycles
+                    WHERE id NOT IN (
+                        SELECT id FROM cognition_cycles
+                        ORDER BY timestamp DESC
+                        LIMIT ?
+                    )
+                """, (keep_cycles,))
+                conn.commit()
+                logger.info(f"Compressed cognition memory: kept {keep_cycles} cycles")
 
     except Exception as e:
         logger.warning(f"Failed to compress cognition memory: {e}")
@@ -434,28 +411,24 @@ def compress_cognition_memory(keep_cycles: int = 20):
 def save_daily_cognition_reflection(reflection: dict):
     """Save final daily cognition reflection."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        c = conn.cursor()
-
         today = date.today().isoformat()
-        c.execute("""
-            INSERT OR REPLACE INTO cognition_daily_reflections
-            (date, cognition_summary, strongest_patterns, failed_assumptions,
-             regime_behavior, unexpected_anomalies, next_day_watch_themes, unresolved_questions)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            today,
-            reflection.get("cognition_summary", ""),
-            json.dumps(reflection.get("strongest_patterns", [])),
-            json.dumps(reflection.get("failed_assumptions", [])),
-            reflection.get("regime_behavior", ""),
-            json.dumps(reflection.get("unexpected_anomalies", [])),
-            json.dumps(reflection.get("next_day_watch_themes", [])),
-            json.dumps(reflection.get("unresolved_questions", [])),
-        ))
-
-        conn.commit()
-        conn.close()
+        with _db_conn() as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO cognition_daily_reflections
+                (date, cognition_summary, strongest_patterns, failed_assumptions,
+                 regime_behavior, unexpected_anomalies, next_day_watch_themes, unresolved_questions)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                today,
+                reflection.get("cognition_summary", ""),
+                json.dumps(reflection.get("strongest_patterns", [])),
+                json.dumps(reflection.get("failed_assumptions", [])),
+                reflection.get("regime_behavior", ""),
+                json.dumps(reflection.get("unexpected_anomalies", [])),
+                json.dumps(reflection.get("next_day_watch_themes", [])),
+                json.dumps(reflection.get("unresolved_questions", [])),
+            ))
+            conn.commit()
 
         logger.info(f"Daily cognition reflection saved: {today}")
 
@@ -466,17 +439,12 @@ def save_daily_cognition_reflection(reflection: dict):
 def get_today_daily_reflection() -> Optional[dict]:
     """Get today's daily cognition reflection."""
     try:
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        conn.row_factory = sqlite3.Row
-        c = conn.cursor()
-
         today = date.today().isoformat()
-        row = c.execute("""
-            SELECT * FROM cognition_daily_reflections
-            WHERE date = ?
-        """, (today,)).fetchone()
-
-        conn.close()
+        with _db_conn(row_factory=sqlite3.Row) as conn:
+            row = conn.execute("""
+                SELECT * FROM cognition_daily_reflections
+                WHERE date = ?
+            """, (today,)).fetchone()
 
         if not row:
             return None

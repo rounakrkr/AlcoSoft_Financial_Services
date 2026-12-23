@@ -6,7 +6,7 @@ def clean_server():
     
     # Directories to delete
     dirs_to_delete = [
-        'tests', 'research', 'scratch', 'war_room', 'docs', 'reflection', 'GOAL'
+        'tests', 'research', 'scratch', 'war_room', 'docs', 'GOAL'
     ]
     
     # Specific files to delete

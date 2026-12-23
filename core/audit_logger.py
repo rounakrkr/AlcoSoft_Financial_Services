@@ -40,15 +40,22 @@ class AuditEntry:
 class AuditLogger:
     """Structured audit trail for compliance."""
     
+    def _sync_today(self) -> tuple[str, str]:
+        today = datetime.now().strftime("%Y-%m-%d")
+        audit_file = os.path.join(AUDIT_DIR, f"{today}.jsonl")
+        self.today = today
+        self.audit_file = audit_file
+        return today, audit_file
+
     def __init__(self):
-        self.today = datetime.now().strftime("%Y-%m-%d")
-        self.audit_file = os.path.join(AUDIT_DIR, f"{self.today}.jsonl")
-    
+        self._sync_today()
+
     def log_event(self, event_type: str, data: dict, severity: str = "INFO"):
         """Log an event to audit trail."""
+        _, audit_file = self._sync_today()
         entry = AuditEntry(event_type, data, severity)
         
-        with open(self.audit_file, "a", encoding="utf-8") as f:
+        with open(audit_file, "a", encoding="utf-8") as f:
             f.write(entry.to_json() + "\n")
         
         # Also log to main logger
@@ -196,11 +203,12 @@ class AuditLogger:
     
     def get_today_events(self, event_type: str = None) -> list:
         """Get audit events from today."""
-        if not os.path.exists(self.audit_file):
+        _, audit_file = self._sync_today()
+        if not os.path.exists(audit_file):
             return []
         
         events = []
-        with open(self.audit_file, "r", encoding="utf-8") as f:
+        with open(audit_file, "r", encoding="utf-8") as f:
             for line in f:
                 try:
                     event = json.loads(line)
@@ -213,8 +221,9 @@ class AuditLogger:
     
     def export_compliance_report(self, filepath: str = None) -> str:
         """Generate compliance report for the day."""
+        today, _ = self._sync_today()
         if filepath is None:
-            filepath = os.path.join(AUDIT_DIR, f"{self.today}_report.txt")
+            filepath = os.path.join(AUDIT_DIR, f"{today}_report.txt")
         
         events = self.get_today_events()
         trades = [e for e in events if e["event_type"] == "POSITION_CLOSED"]

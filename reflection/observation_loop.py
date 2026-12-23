@@ -245,6 +245,11 @@ async def run_observation_cycle():
     even after execution stops at 3:00 PM.
     """
     try:
+        from core.trading_settings import get as cfg
+        if not bool(cfg("scheduling", "cognition_agents_enabled", False)):
+            logger.debug("Observation cycle skipped (cognition_agents_enabled=false).")
+            return
+
         logger.info("🔍 Running observation cycle...")
 
         # ─ INTEGRATION: Trigger cognitive agents (every 15 min, 9:30 AM - 3:15 PM)

@@ -47,6 +47,7 @@ midcap_key_files/
 
 # ── One-off output / validation text files ────────────────────
 *.txt
+!requirements.txt
 output.txt
 full_output.txt
 validation_output.txt

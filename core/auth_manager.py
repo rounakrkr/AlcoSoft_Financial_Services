@@ -1,8 +1,10 @@
+import contextlib
 import sqlite3
 import os
 import time
 import hmac
 import logging
+import logging.handlers
 from datetime import datetime, timedelta
 from flask import request, current_app, abort
 from flask_login import UserMixin, current_user
@@ -15,6 +17,20 @@ logger = logging.getLogger(__name__)
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.path.join(_ROOT, "data", "alcosoft.db")
 AUDIT_LOG_PATH = os.path.join(_ROOT, "data", "auth_audit.log")
+
+_auth_audit_logger = logging.getLogger("alcosoft.auth_audit")
+_auth_audit_logger.propagate = False
+if not _auth_audit_logger.handlers:
+    try:
+        os.makedirs(os.path.dirname(AUDIT_LOG_PATH), exist_ok=True)
+        _audit_handler = logging.handlers.RotatingFileHandler(
+            AUDIT_LOG_PATH, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )
+        _audit_handler.setFormatter(logging.Formatter("%(message)s"))
+        _auth_audit_logger.addHandler(_audit_handler)
+        _auth_audit_logger.setLevel(logging.INFO)
+    except Exception:
+        pass
 
 # ── Brute-force protection (P3-Q3) ───────────────────────────
 # In-memory throttle keyed by (username, ip). Not distributed, but the dashboard
@@ -42,10 +58,17 @@ def is_login_locked() -> tuple[bool, int]:
 
 def _register_login_failure():
     key = _login_key()
+    now = time.time()
+    if len(_login_attempts) > 2000:
+        stale_keys = [k for k, v in _login_attempts.items() if v.get("locked_until", 0) and v["locked_until"] < now]
+        for k in stale_keys:
+            _login_attempts.pop(k, None)
+        if len(_login_attempts) > 2000:
+            _login_attempts.clear()
     rec = _login_attempts.get(key, {"count": 0, "locked_until": 0})
     rec["count"] = rec.get("count", 0) + 1
     if rec["count"] >= _MAX_LOGIN_ATTEMPTS:
-        rec["locked_until"] = time.time() + _LOGIN_LOCKOUT_SEC
+        rec["locked_until"] = now + _LOGIN_LOCKOUT_SEC
         rec["count"] = 0
         logger.warning("🔒 Login locked for %s for %ss (too many failures)", key, _LOGIN_LOCKOUT_SEC)
     _login_attempts[key] = rec
@@ -54,10 +77,16 @@ def _register_login_failure():
 def _register_login_success():
     _login_attempts.pop(_login_key(), None)
 
+@contextlib.contextmanager
 def _get_conn():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
-    conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.row_factory = sqlite3.Row
+        yield conn
+    finally:
+        conn.close()
 
 def initialize_auth_db():
     try:
@@ -79,12 +108,15 @@ def log_auth_event(event_type: str, username: str, success: bool, details: str =
     timestamp = datetime.now().isoformat()
     ip = request.remote_addr if request else "unknown"
     status = "SUCCESS" if success else "FAILED"
-    log_entry = f"[{timestamp}] [{ip}] {event_type} | User: {username} | Status: {status} | {details}\n"
-    
+    log_entry = f"[{timestamp}] [{ip}] {event_type} | User: {username} | Status: {status} | {details}"
+
     try:
-        os.makedirs(os.path.dirname(AUDIT_LOG_PATH), exist_ok=True)
-        with open(AUDIT_LOG_PATH, "a") as f:
-            f.write(log_entry)
+        if _auth_audit_logger.handlers:
+            _auth_audit_logger.info(log_entry)
+        else:
+            os.makedirs(os.path.dirname(AUDIT_LOG_PATH), exist_ok=True)
+            with open(AUDIT_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(log_entry + "\n")
     except Exception as e:
         logger.error(f"Failed to write to auth audit log: {e}")
 
@@ -149,6 +181,9 @@ def authenticate_user(username, password):
     return None
 
 
+_bypass_weak_warned = False
+
+
 def is_trusted_local_admin_access():
     """Controlled break-glass local admin access.
 
@@ -158,6 +193,7 @@ def is_trusted_local_admin_access():
     now gated on a strong shared secret supplied in the X-Local-Admin-Token header,
     so the bypass is no longer passwordless.
     """
+    global _bypass_weak_warned
     if os.environ.get('LOCAL_ADMIN_BYPASS', 'false').lower() != 'true':
         return False
     if not request:
@@ -165,10 +201,12 @@ def is_trusted_local_admin_access():
 
     expected = os.environ.get('LOCAL_ADMIN_BYPASS_TOKEN', '')
     if not expected or len(expected) < 16:
-        logger.error(
-            "LOCAL_ADMIN_BYPASS is enabled but LOCAL_ADMIN_BYPASS_TOKEN is unset or too "
-            "weak (<16 chars). Refusing passwordless bypass."
-        )
+        if not _bypass_weak_warned:
+            _bypass_weak_warned = True
+            logger.warning(
+                "LOCAL_ADMIN_BYPASS is enabled but LOCAL_ADMIN_BYPASS_TOKEN is unset or too "
+                "weak (<16 chars). Refusing passwordless bypass."
+            )
         return False
 
     provided = request.headers.get('X-Local-Admin-Token', '')

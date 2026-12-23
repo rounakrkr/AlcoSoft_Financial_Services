@@ -28,8 +28,10 @@ import ta
 import google.generativeai as genai
 from dotenv import load_dotenv
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from core.market_calendar import is_trading_day
 from core.state_manager import save_briefing
-from core.safe_io import safe_read_json
+from core.safe_io import atomic_write_json, safe_read_json
 from core.trading_settings import get as cfg
 
 load_dotenv()
@@ -38,6 +40,7 @@ logger = logging.getLogger(__name__)
 UPSTOX_TOKENS_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "upstox_tokens.json")
 UPSTOX_CACHE_TTL_SEC    = 300
 UPSTOX_FAILURE_COOLDOWN_SEC = 30
+_UPSTOX_CACHE_LOCK = threading.Lock()
 _UPSTOX_HISTORY_CACHE: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}
 _UPSTOX_FAILED_UNTIL:  dict[str, float] = {}
 _screener_instrument_cache: dict[str, str] = {}
@@ -46,22 +49,31 @@ _screener_instrument_cache_loaded: bool = False
 import niftystocks.ns as ns
 
 # ── Stock Universe (Configurable) ────────────────────────────
+_EXCLUDED_DELISTED = {"IBULHSGFIN", "IBULLSLTD"}
+_symbol_translation = {
+    "AMARAJABAT": "ARE&M",
+    "SRTRANSFIN": "SHRIRAMFIN",
+    "L&TFH": "LTF",
+    "GMRINFRA": "GMRAIRPORT",
+    "MINDTREE": "LTM",
+    "LTIMINDTREE": "LTM",
+    "LTIM": "LTM",
+    "TATAMOTOR": "TATAMOTORS",
+    "ZOMATO": "ETERNAL",
+}
 try:
     MIDCAP_50 = ns.get_nifty_midcap50()
-    
-    # Translation mapping for companies that have changed ticker symbols on Upstox
-    _symbol_translation = {
-        "AMARAJABAT": "ARE&M",
-        "SRTRANSFIN": "SHRIRAMFIN",
-        "L&TFH": "LTF",
-        "GMRINFRA": "GMRAIRPORT"
-    }
-    MIDCAP_50 = [_symbol_translation.get(sym, sym) for sym in MIDCAP_50 if sym != "IBULHSGFIN"]
-    
+    MIDCAP_50 = [
+        _symbol_translation.get(sym, sym)
+        for sym in MIDCAP_50
+        if sym not in _EXCLUDED_DELISTED
+    ]
+    # Preserve order while deduplicating any post-translation collisions
+    MIDCAP_50 = list(dict.fromkeys(MIDCAP_50))
 except Exception as e:
     logger.error(f"Failed to fetch Midcap 50 from niftystocks: {e}")
     MIDCAP_50 = [
-        "VODAFONE IDEA", "YESBANK", "IDFCFIRSTB", "PNB", "BANKBARODA", "BHEL", "SAIL", "ZOMATO", "UNIONBANK", "INDIANB", "GMRINFRA", "NHPC", "SUZLON", "TVSMOTOR", "ASHOKLEY", "BANDHANBNK", "FEDERALBNK", "L&TFH", "ABCAPITAL", "M&MFIN", "CHOLAFIN", "RECLTD", "PFC", "LICHSGFIN", "SRF", "AUBANK", "VOLTAS", "CUMMINSIND", "BHARATFORG", "ASTRAL", "BALKRISIND", "GODREJPROP", "OBEROIRLTY", "PERSISTENT", "COFORGE", "MPHASIS", "LTTS", "TATACOMM", "JUBLFOOD", "ESCORTS", "POLYCAB", "APOLLOTYRE", "MRF", "PAGEIND", "PIIND", "TRENT", "COROMANDEL", "MAXHEALTH", "SYNGENE", "LAURUSLABS"
+        "IDEA", "YESBANK", "IDFCFIRSTB", "PNB", "BANKBARODA", "BHEL", "SAIL", "ETERNAL", "UNIONBANK", "BANKINDIA", "GMRAIRPORT", "NHPC", "SUZLON", "TVSMOTOR", "ASHOKLEY", "BANDHANBNK", "FEDERALBNK", "LTF", "ABCAPITAL", "M&MFIN", "CHOLAFIN", "RECLTD", "PFC", "LICHSGFIN", "SRF", "AUBANK", "VOLTAS", "CUMMINSIND", "BHARATFORG", "ASTRAL", "BALKRISIND", "GODREJPROP", "OBEROIRLTY", "PERSISTENT", "COFORGE", "LTM", "LTTS", "TATACOMM", "JUBLFOOD", "ESCORTS", "POLYCAB", "APOLLOTYRE", "MRF", "PAGEIND", "PIIND", "TRENT", "COROMANDEL", "MAXHEALTH", "SYNGENE", "LAURUSLABS"
     ]
 
 def _screener_counts():
@@ -98,7 +110,7 @@ def _coerce_pick_confidence(raw, fallback_score) -> int:
 #   MAIN ENTRY POINT
 # ════════════════════════════════════════════════════════════
 
-def run_morning_screener():
+def run_morning_screener(force: bool = False):
     """
     Called at 8:45 AM.
 
@@ -109,6 +121,10 @@ def run_morning_screener():
     Step 5: Total = N (AI) + (screener_total - N) (Math) = screener_total stocks for trading.
     Step 6: Write briefing JSON.
     """
+    if not force and not is_trading_day(datetime.now().date()):
+        logger.info("🗓️ Non-trading day — skipping morning screener.")
+        return True
+
     logger.info("🔄 SCREENER STARTED")
 
     # STEP 1: Fetch stock data from Yahoo Finance
@@ -129,24 +145,38 @@ def run_morning_screener():
     screener_total, cognition_count, _ = _screener_counts()
     logger.info(f"   Configuration: cognition_count={cognition_count}, screener_total={screener_total}")
 
-    # STEP 3: Gemini AI picks stocks
-    logger.info("[3/6] Running Gemini AI analysis...")
+    # STEP 3: Gemini AI picks stocks (only when cognition_agents_enabled is ON)
     all_candidates = scored  # ALL scored stocks
     allowed_symbols = {s["symbol"] for s in all_candidates}
 
     try:
-        ai_cognition_picks = _gemini_pick_stocks(all_candidates)
-        ai_cognition_picks = _validate_screener_picks(
-            ai_cognition_picks, allowed_symbols, all_candidates
+        from core.trading_settings import get as _cfg_get
+        ai_enabled = bool(_cfg_get("scheduling", "cognition_agents_enabled", False))
+    except Exception:
+        ai_enabled = False
+
+    if not ai_enabled:
+        logger.info(
+            "[3/6] Cognition agents OFF — using deterministic math screener picks (top %d).",
+            cognition_count,
         )
-        if not ai_cognition_picks:
-            logger.warning(f"⚠️  Gemini returned no valid picks. Using math fallback for top {cognition_count}.")
-            ai_cognition_picks = _fallback_picks(scored[:cognition_count])
-        logger.info(f"✅ Step 3 complete: Gemini picked {len(ai_cognition_picks)} stocks")
-    except Exception as e:
-        logger.error(f"❌ GEMINI API ERROR: {str(e)[:100]}. Using math fallback.")
         ai_cognition_picks = _fallback_picks(scored[:cognition_count])
-        logger.info(f"✅ Step 3 fallback: Math-based picks {len(ai_cognition_picks)} stocks")
+    else:
+        logger.info("[3/6] Running Gemini AI analysis...")
+        try:
+            ai_cognition_picks = _gemini_pick_stocks(all_candidates)
+            ai_cognition_picks = _validate_screener_picks(
+                ai_cognition_picks, allowed_symbols, all_candidates
+            )
+            if not ai_cognition_picks:
+                logger.warning(f"⚠️  Gemini returned no valid picks. Using math fallback for top {cognition_count}.")
+                ai_cognition_picks = _fallback_picks(scored[:cognition_count])
+            else:
+                logger.info(f"✅ Step 3 complete: Gemini picked {len(ai_cognition_picks)} stocks")
+        except Exception as e:
+            logger.warning(f"⚠️  Gemini screener skipped ({str(e)[:100]}). Using math fallback.")
+            ai_cognition_picks = _fallback_picks(scored[:cognition_count])
+            logger.info(f"✅ Step 3 fallback: Math-based picks {len(ai_cognition_picks)} stocks")
 
     logger.info(f"   AI cognition picks: {[p['ticker'] for p in ai_cognition_picks]}")
 
@@ -368,13 +398,21 @@ def _load_screener_instrument_keys() -> dict[str, str]:
             for row in reader:
                 if sym_col is None:
                     sym_col = "tradingsymbol" if "tradingsymbol" in row else "trading_symbol"
-                sym = str(row.get(sym_col, "")).replace("-EQ", "").upper()
-                key = str(row.get("instrument_key", ""))
-                if sym and key and "NSE" in key:
-                    mapping[sym] = key
+                raw_sym = str(row.get(sym_col, "")).strip()
+                key = str(row.get("instrument_key", "")).strip()
+                if not key:
+                    continue
+                if key.startswith("NSE_EQ|"):
+                    sym = raw_sym.replace("-EQ", "").upper()
+                    if sym and sym not in mapping:
+                        mapping[sym] = key
+                elif key == "NSE_INDEX|Nifty 50":
+                    mapping["NIFTY"] = key
         _screener_instrument_cache = mapping
         _screener_instrument_cache_loaded = True
-        logger.info("[Screener/Upstox] Downloaded %d instrument keys.", len(mapping))
+        if mapping:
+            atomic_write_json(UPSTOX_TOKENS_PATH, mapping, label="screener upstox tokens", log=logger)
+        logger.info("[Screener/Upstox] Downloaded %d NSE_EQ instrument keys.", len(mapping))
     except Exception as e:
         logger.error("[Screener/Upstox] Instrument key download failed: %s", e)
     return _screener_instrument_cache
@@ -399,13 +437,14 @@ def _fetch_yahoo_history(symbol: str, period: str = "30d", interval: str = "1d",
 
     cache_key = (clean_sym, interval)
     now_ts = time.time()
-    cached = _UPSTOX_HISTORY_CACHE.get(cache_key)
-    if cached and now_ts - cached[0] < UPSTOX_CACHE_TTL_SEC:
-        return cached[1].copy()
+    with _UPSTOX_CACHE_LOCK:
+        cached = _UPSTOX_HISTORY_CACHE.get(cache_key)
+        if cached and now_ts - cached[0] < UPSTOX_CACHE_TTL_SEC:
+            return cached[1].copy()
 
-    failed_until = _UPSTOX_FAILED_UNTIL.get(clean_sym, 0.0)
-    if failed_until > now_ts:
-        raise RuntimeError(f"[Screener/Upstox] Cooldown active for {clean_sym}")
+        failed_until = _UPSTOX_FAILED_UNTIL.get(clean_sym, 0.0)
+        if failed_until > now_ts:
+            raise RuntimeError(f"[Screener/Upstox] Cooldown active for {clean_sym}")
 
     keys = _load_screener_instrument_keys()
     instrument_key = keys.get(clean_sym)
@@ -423,16 +462,19 @@ def _fetch_yahoo_history(symbol: str, period: str = "30d", interval: str = "1d",
     try:
         resp = requests.get(url, headers=_headers, timeout=timeout)
     except requests.exceptions.RequestException as e:
-        _UPSTOX_FAILED_UNTIL[clean_sym] = now_ts + UPSTOX_FAILURE_COOLDOWN_SEC
+        with _UPSTOX_CACHE_LOCK:
+            _UPSTOX_FAILED_UNTIL[clean_sym] = now_ts + UPSTOX_FAILURE_COOLDOWN_SEC
         raise RuntimeError(f"[Screener/Upstox] Network error for {symbol}: {e}")
 
     if resp.status_code == 401:
         raise RuntimeError(f"[Screener/Upstox] Auth error — check UPSTOX_ACCESS_TOKEN")
     if resp.status_code == 429:
-        _UPSTOX_FAILED_UNTIL[clean_sym] = now_ts + 60
+        with _UPSTOX_CACHE_LOCK:
+            _UPSTOX_FAILED_UNTIL[clean_sym] = now_ts + 60
         raise RuntimeError(f"[Screener/Upstox] Rate limited for {symbol}")
     if resp.status_code != 200:
-        _UPSTOX_FAILED_UNTIL[clean_sym] = now_ts + UPSTOX_FAILURE_COOLDOWN_SEC
+        with _UPSTOX_CACHE_LOCK:
+            _UPSTOX_FAILED_UNTIL[clean_sym] = now_ts + UPSTOX_FAILURE_COOLDOWN_SEC
         raise RuntimeError(f"[Screener/Upstox] HTTP {resp.status_code} for {symbol}")
 
     candles = (resp.json().get("data") or {}).get("candles") or []
@@ -454,7 +496,8 @@ def _fetch_yahoo_history(symbol: str, period: str = "30d", interval: str = "1d",
     frame = pd.DataFrame(rows).set_index("_ts").sort_index()
     frame = frame[~frame.index.duplicated(keep="first")].dropna(subset=["Close"])
     frame = _drop_incomplete_candle_if_present(frame, interval=interval)
-    _UPSTOX_HISTORY_CACHE[cache_key] = (time.time(), frame.copy())
+    with _UPSTOX_CACHE_LOCK:
+        _UPSTOX_HISTORY_CACHE[cache_key] = (time.time(), frame.copy())
     logger.debug("[Screener/Upstox] %s — fetched %d daily candles", symbol, len(frame))
     return frame
 
@@ -462,39 +505,37 @@ def _fetch_yahoo_history(symbol: str, period: str = "30d", interval: str = "1d",
 
 def _fetch_all_summaries() -> list[dict]:
     """
-    Fetches OHLCV + indicators for all MIDCAP_50 stocks.
-    FIX 1: ticker variable properly passed into thread via default arg.
-    FIX 2: news fetch separated with its own timeout.
-    FIX 3: TATAMOTOR → TATAMOTORS, LTIMINDTREE → LTIM in MIDCAP_50 list.
+    Fetches OHLCV + indicators for all MIDCAP_50 stocks in parallel (bounded pool).
     """
     summaries = []
     failed_symbols = []
     timeout_symbols = []
-    logger.info(f"Fetching Upstox historical data for {len(MIDCAP_50)} stocks (8s timeout per stock)...")
+    logger.info(f"Fetching Upstox historical data for {len(MIDCAP_50)} stocks (parallel 8 workers)...")
 
-    def _fetch_one(sym, result):
+    def _fetch_one(sym: str) -> tuple[str, pd.DataFrame | None, str | None]:
         try:
-            hist = _fetch_yahoo_history(sym, period="30d", interval="1d")
-            result["hist"] = hist
+            hist = _fetch_yahoo_history(sym, period="30d", interval="1d", timeout=8.0)
+            return sym, hist, None
         except Exception as e:
-            result["error"] = str(e)
+            return sym, None, str(e)
+
+    results_by_sym: dict[str, tuple[pd.DataFrame | None, str | None]] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        future_map = {pool.submit(_fetch_one, sym): sym for sym in MIDCAP_50}
+        for fut in as_completed(future_map):
+            sym = future_map[fut]
+            try:
+                _, hist, err = fut.result(timeout=10.0)
+                results_by_sym[sym] = (hist, err)
+            except Exception as e:
+                results_by_sym[sym] = (None, str(e))
 
     for symbol in MIDCAP_50:
-        result = {}
-        th = threading.Thread(target=_fetch_one, args=(symbol, result), daemon=True)
-        th.start()
-        th.join(timeout=8.0)
-
-        if th.is_alive():
-            timeout_symbols.append(symbol)
-            logger.debug(f"  {symbol}: TIMEOUT — skipped")
+        hist, err = results_by_sym.get(symbol, (None, "Missing result"))
+        if err:
+            failed_symbols.append(f"{symbol}({err[:30]})")
             continue
 
-        if result.get("error"):
-            failed_symbols.append(f"{symbol}({result['error'][:30]})")
-            continue
-
-        hist = result.get("hist")
         if hist is None or hist.empty or len(hist) < 22:
             logger.debug(f"  {symbol}: insufficient data ({len(hist) if hist is not None else 0} bars)")
             continue
@@ -586,7 +627,8 @@ def _get_stock_market_bias(symbol: str) -> str:
     
     def fetch_stock_bias():
         try:
-            hist = _fetch_yahoo_history(symbol, period="5d", interval="1d", timeout=2.0)
+            # Reuse cached 30d history fetched during Step 1 to avoid 43 extra API requests
+            hist = _fetch_yahoo_history(symbol, period="30d", interval="1d", timeout=2.0)
             if hist.empty or len(hist) < 3:
                 result_container["bias"] = "NEUTRAL"
                 return
@@ -614,7 +656,11 @@ def _get_stock_market_bias(symbol: str) -> str:
 
 def _gemini_pick_stocks(candidates: list[dict]) -> list[dict]:
     try:
-        genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+        api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+        if not api_key:
+            logger.info("GEMINI_API_KEY not configured — using math fallback for screener picks.")
+            return []
+        genai.configure(api_key=api_key)
         model = genai.GenerativeModel(model_name="gemini-flash-lite-latest")
 
         system_prompt = _screener_system_prompt()
@@ -674,7 +720,11 @@ def _gemini_pick_stocks(candidates: list[dict]) -> list[dict]:
         return formatted
 
     except Exception as e:
-        logger.error(f"Gemini screener failed: {e}")
+        msg = str(e)
+        if "403" in msg or "ACCESS_DENIED" in msg or "Permission denied" in msg:
+            logger.warning("Gemini screener disabled/denied (403); falling back to math scoring.")
+        else:
+            logger.error(f"Gemini screener failed: {e}")
         return []
 
 
@@ -810,7 +860,7 @@ if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
     print("Running morning screener standalone...")
-    run_morning_screener()
+    run_morning_screener(force=True)
 
     briefing = safe_read_json(
         "data/session_briefing.json",

@@ -66,21 +66,25 @@ def get_nse_tick_size(price: float) -> float:
         return 5.00
 
 def round_to_tick(price: float) -> float:
-    """Rounds a price to its nearest valid NSE tick size."""
+    """Rounds a price to its nearest valid NSE tick size cleanly without FP noise."""
     tick = get_nse_tick_size(price)
-    return round(price / tick) * tick
+    return round(round(price / tick) * tick, 2)
 
 
 # ── Secrets / mode stay in .env ───────────────────────────────
-TRADING_MODE = os.getenv("TRADING_MODE", "PAPER")
+_LAST_OBS_ENV_MODE = os.getenv("TRADING_MODE", "PAPER").strip().upper() or "PAPER"
+TRADING_MODE = _LAST_OBS_ENV_MODE
+_LAST_OBS_GLOBAL_MODE = TRADING_MODE
 INTRADAY_SQUAREOFF = dt_time(15, 15)
-_capital_cache: float = 10000.0
+_capital_cache: float = 0.0
 _capital_last_update: float = 0.0
 _capital_last_fetch_ok: bool = False
 CAPITAL_CACHE_TTL = 300
 _order_lock = threading.RLock()
 _capital_api_failures: int = 0
 _CAPITAL_API_FAILURE_ALERT_THRESHOLD = 3
+_last_daily_loss_halt_date: str | None = None
+_tsl_last_closed_bucket: dict[str, str] = {}
 
 # ── Squareoff flag — prevents repeated calls after 3:15 ──────
 # _squareoff_done_date guards against the flag sticking across days: it is reset
@@ -94,6 +98,8 @@ RISK_REDUCING_SELL_REASONS = {
     "SQUAREOFF",
     "EMERGENCY_SQUAREOFF",
     "MANUAL_SQUAREOFF",
+    "PARTIAL_PROFIT_TARGET",
+    "PARTIAL_EXIT_RSI",
 }
 
 # ── Configuration validation ──────────────────────────────────
@@ -111,8 +117,24 @@ _SL_RECOVERY_BACKOFF_FACTOR:    int = 2     # Double delay each time
 _SL_RECOVERY_LOG_EVERY_N:       int = 5     # Log a summary every N failures
 
 
+def _get_trading_mode() -> str:
+    global _LAST_OBS_ENV_MODE, _LAST_OBS_GLOBAL_MODE, TRADING_MODE
+    env_mode = (os.getenv("TRADING_MODE", "PAPER") or "PAPER").strip().upper() or "PAPER"
+    cur_global = str(TRADING_MODE or "PAPER").strip().upper() or "PAPER"
+    if cur_global != _LAST_OBS_GLOBAL_MODE:
+        _LAST_OBS_GLOBAL_MODE = cur_global
+        return cur_global
+    if env_mode != _LAST_OBS_ENV_MODE:
+        _LAST_OBS_ENV_MODE = env_mode
+        TRADING_MODE = env_mode
+        _LAST_OBS_GLOBAL_MODE = env_mode
+        return env_mode
+    return cur_global
+
+
 def _is_risk_reducing_sell(reason: str) -> bool:
-    return str(reason or "").strip().upper() in RISK_REDUCING_SELL_REASONS
+    r = str(reason or "").strip().upper()
+    return r in RISK_REDUCING_SELL_REASONS or r.startswith("SELL_SET:")
 
 
 def _extract_broker_fill_price(row: dict | None) -> float:
@@ -303,16 +325,30 @@ def calculate_total_buying_power() -> dict:
     }
 
 
+def _paper_starting_equity() -> float:
+    """Return today's PAPER starting capital (compounded if enabled, else paper_capital)."""
+    base_cfg = max(0.0, safe_float(cfg("risk", "paper_capital", 100000), 100000.0))
+    if not bool(cfg("risk", "paper_compounding_enabled", True)):
+        return base_cfg
+    try:
+        from core.state_manager import get_today_stats
+        stats = get_today_stats()
+        if stats and stats.get("capital_start") is not None:
+            return max(0.0, safe_float(stats["capital_start"], base_cfg))
+    except Exception:
+        pass
+    return base_cfg
+
+
 def _capital_base_for_sizing() -> float:
     """
     Account capital base for sizing.
 
     Open positions are handled by the deployment/leverage constraint. In PAPER
-    mode, using cash-after-open-positions here collapses buying power to zero
-    as soon as a margin-sized position exists.
+    mode, uses compounded start-of-day equity + today's closed PnL.
     """
-    if TRADING_MODE == "PAPER":
-        initial = max(0.0, safe_float(cfg("risk", "paper_capital", 10000), 10000.0))
+    if _get_trading_mode() == "PAPER":
+        initial = _paper_starting_equity()
         closed_pnl = safe_float(get_today_gross_pnl(), 0.0)
         return max(0.0, initial + closed_pnl)
 
@@ -542,7 +578,7 @@ def calculate_quantity(symbol: str, price: float, stop_loss: float, risk_pct: fl
     margin_source = "CASH (No Margin)"
 
     if allow_margin:
-        if TRADING_MODE == "LIVE":
+        if _get_trading_mode() == "LIVE":
             try:
                 from core.kotak_client import get_client
                 from core.api_resilience import call_broker_api
@@ -835,10 +871,14 @@ def _current_position_valuation() -> dict:
 
         entry_value = qty * entry_price
         current_value = qty * current_price
+        direction = str(p.get("action") or "LONG").strip().upper()
 
         entry_position_value += entry_value
         current_position_value += current_value
-        unrealized_pnl += current_value - entry_value
+        if direction == "SHORT":
+            unrealized_pnl += entry_value - current_value
+        else:
+            unrealized_pnl += current_value - entry_value
 
     return {
         "entry_position_value": entry_position_value,
@@ -902,7 +942,7 @@ def place_entry_order(
         logger.error("🔴 Order circuit OPEN — blocking BUY for %s", symbol)
         return {}
 
-    if TRADING_MODE == "LIVE" and not validate_and_fix_session_before_order():
+    if _get_trading_mode() == "LIVE" and not validate_and_fix_session_before_order():
         logger.error(
             f"❌ BUY BLOCKED: Session not ready for {symbol} "
             f"(token invalid or couldn't refresh)"
@@ -967,12 +1007,13 @@ def _place_entry_order_impl(
 
     quantity     = calculate_quantity(symbol, entry_price, stop_loss, risk_pct)
     if quantity <= 0:
+        avail_cap = _calculate_paper_capital_available() if os.getenv("TRADING_MODE", "PAPER") == "PAPER" else _get_available_capital()
         logger.error(
             "BUY rejected for %s: invalid/insufficient quantity %r | price=%s | available=%s",
             symbol,
             quantity,
             entry_price,
-            _get_available_capital(),
+            avail_cap,
         )
         return {}
 
@@ -1045,7 +1086,12 @@ def _place_entry_order_impl(
         "entry_ws_candles": _entry_candles,
     }
 
-    if TRADING_MODE == "PAPER":
+    mode = _get_trading_mode()
+    if mode == "PAPER":
+        slip = max(0.0, safe_float(cfg("risk", "paper_slippage_pct", 0.0), 0.0))
+        if slip > 0:
+            entry_price = round_to_tick(entry_price * (1.0 + slip if direction == "LONG" else 1.0 - slip))
+            trade["entry_price"] = entry_price
         trade["order_id"]    = f"PAPER-{symbol}-{datetime.now().strftime('%H%M%S')}"
         trade["sl_order_id"] = f"PAPER-SL-{symbol}-{datetime.now().strftime('%H%M%S')}"
         logger.info(
@@ -1053,7 +1099,7 @@ def _place_entry_order_impl(
             f"@ ₹{entry_price} | SL: ₹{stop_loss} | Target: ₹{target_price}"
         )
 
-    elif TRADING_MODE == "LIVE":
+    elif mode == "LIVE":
         # Step 1 — Place ENTRY order
         trade["order_id"] = _send_kotak_order(
             trading_symbol = trading_symbol,
@@ -1234,9 +1280,10 @@ def _place_entry_order_impl(
             # Permanent audit trail entry
             try:
                 audit_system_error(
+                    "SL_PLACEMENT_FAILED",
                     f"Broker SL-M placement failed for {symbol} after {_SL_MAX_EXT_RETRIES} attempts. "
                     f"Position saved with software-only SL. Recovery driven by kotak_sl_order_id=NULL. "
-                    f"BUY order_id={trade['order_id']} entry={entry_price} sl={stop_loss}."
+                    f"BUY order_id={trade['order_id']} entry={entry_price} sl={stop_loss}.",
                 )
             except Exception:
                 pass
@@ -1261,7 +1308,7 @@ def _place_entry_order_impl(
     save_open_position(trade)
     try:
         from core.alerts import alert_buy
-        alert_buy(symbol, quantity, entry_price, strategy, trade.get("order_id") or "")
+        alert_buy(symbol, quantity, entry_price, strategy, trade.get("order_id") or "", direction=direction)
     except Exception:
         pass
     return trade
@@ -1321,6 +1368,87 @@ def place_sell_order(
         return False
 
 
+def _extract_position_row_net_qty(row: dict) -> int:
+    """Compute exact signed net quantity for a single broker position row."""
+    for key in ("netQty", "net_qty", "flNetQty", "netQuantity", "qty"):
+        if key in row and row[key] not in (None, ""):
+            return safe_int(row[key], 0)
+
+    if any(row.get(k) not in (None, "") for k in ("buyQty", "sellQty")):
+        return int(safe_float(row.get("buyQty"), 0.0) - safe_float(row.get("sellQty"), 0.0))
+
+    buy_total = safe_float(row.get("cfBuyQty"), 0.0) + safe_float(row.get("flBuyQty"), 0.0)
+    sell_total = safe_float(row.get("cfSellQty"), 0.0) + safe_float(row.get("flSellQty"), 0.0)
+    return int(buy_total - sell_total)
+
+
+def _get_live_broker_net_qty(symbol: str, product: str = "MIS") -> int:
+    """
+    Fetch product-scoped signed net position quantity for ``symbol`` from Kotak.
+
+    Treats Kotak's ``stCode: 5203`` ("No Data") as confirmed flat (0), while
+    raising on any API failure or non-5203 error so callers fail closed instead
+    of treating an outage as a flat position.
+    """
+    from core.api_resilience import call_broker_api
+    from core.broker_reconciliation import _normalize_symbol
+    from core.kotak_client import get_client
+
+    client = get_client()
+    raw = call_broker_api(client.positions)
+    if raw is None:
+        raise RuntimeError("broker positions returned None")
+
+    if isinstance(raw, list):
+        rows = [row for row in raw if isinstance(row, dict)]
+    elif isinstance(raw, dict):
+        st_code = str(raw.get("stCode") or "").strip()
+        stat = str(raw.get("stat") or "").strip().lower()
+        err_msg = str(raw.get("errMsg") or raw.get("desc") or "").strip().lower()
+        has_data_key = any(k in raw for k in ("data", "Data", "positions"))
+        data = raw.get("data") if "data" in raw else raw.get("Data") if "Data" in raw else raw.get("positions")
+
+        if st_code == "5203" or (stat == "not_ok" and not data and "no data" in err_msg):
+            return 0
+        if raw.get("error") or raw.get("Error") or raw.get("Error Message"):
+            raise RuntimeError(f"broker positions error: {raw}")
+        if stat == "not_ok":
+            raise RuntimeError(f"broker positions Not_Ok: {raw}")
+        if not has_data_key and stat != "ok":
+            raise RuntimeError(f"unexpected broker positions payload: {raw}")
+        if isinstance(data, dict):
+            nested = data.get("data") or data.get("positions")
+            rows = [r for r in (nested if isinstance(nested, list) else [data]) if isinstance(r, dict)]
+        elif isinstance(data, list):
+            rows = [r for r in data if isinstance(r, dict)]
+        elif data is None:
+            rows = []
+        else:
+            raise RuntimeError(f"unexpected broker positions data field: {type(data).__name__}")
+    else:
+        raise RuntimeError(f"unexpected broker positions response type: {type(raw).__name__}")
+
+    target_sym = _normalize_symbol(symbol)
+    target_prod = str(product or "").strip().upper()
+    net_qty = 0
+    for row in rows:
+        raw_symbol = (
+            row.get("trdSym")
+            or row.get("pTrdSymbol")
+            or row.get("trading_symbol")
+            or row.get("sym")
+            or row.get("symbol")
+            or ""
+        )
+        if _normalize_symbol(raw_symbol) != target_sym:
+            continue
+        row_prod = str(row.get("prod") or row.get("product") or "").strip().upper()
+        if target_prod and row_prod and row_prod != target_prod:
+            continue
+        net_qty += _extract_position_row_net_qty(row)
+    return int(net_qty)
+
+
 def _place_sell_order_impl(
     symbol:     str,
     exit_price: float,
@@ -1360,13 +1488,20 @@ def _place_sell_order_impl(
     final_exit_price = exit_price
     final_exit_price_source = str(exit_price_source or "unknown")
 
-    if TRADING_MODE == "PAPER":
+    mode = _get_trading_mode()
+    if mode == "PAPER":
+        slip = max(0.0, safe_float(cfg("risk", "paper_slippage_pct", 0.0), 0.0))
+        if slip > 0:
+            side_is_short = str(position.get("action") or "LONG").strip().upper() == "SHORT"
+            final_exit_price = round_to_tick(
+                exit_price * (1.0 + slip if side_is_short else 1.0 - slip)
+            )
         logger.info(
             f"📋 [PAPER] SELL | {symbol} | Qty: {quantity} | "
-            f"@ ₹{exit_price} | Reason: {reason}"
+            f"@ ₹{final_exit_price} | Reason: {reason}"
         )
 
-    elif TRADING_MODE == "LIVE":
+    elif mode == "LIVE":
         # Enforce Cancel-Verify-Replace State Machine
         sl_order_id = position.get("kotak_sl_order_id")
         if sl_order_id:
@@ -1446,6 +1581,84 @@ def _place_sell_order_impl(
                     logger.error(f"🚨 CRITICAL ALERT (STATE D): API Blackout during status query for {sl_order_id} ({e}). Aborting software sell to prevent blind shoot.")
                     return False
 
+        # Manual-exit guard: verify live product-scoped broker net qty before
+        # submitting any exit order so an external/manual close never triggers
+        # a duplicate SELL (or accidental naked short/long).
+        try:
+            broker_qty = _get_live_broker_net_qty(symbol, product=product)
+        except Exception as e:
+            logger.error(
+                "🚨 CRITICAL ALERT: Could not verify live broker net position for %s (%s): %s. "
+                "Aborting software exit to prevent duplicate/naked order.",
+                symbol,
+                product,
+                e,
+            )
+            return False
+
+        direction_upper = str(direction or "LONG").strip().upper()
+        if direction_upper == "LONG":
+            if broker_qty <= 0:
+                logger.warning(
+                    "⚠️ Broker position already flat/closed for %s (%s, broker_qty=%d, local_qty=%d). "
+                    "Skipping exit order and marking local position CLOSED for reconciliation.",
+                    symbol,
+                    product,
+                    broker_qty,
+                    pos_quantity,
+                )
+                db_ok = close_position(
+                    symbol,
+                    exit_price,
+                    reason,
+                    exit_price_source="broker_manual_exit",
+                    reconciliation_status="RECONCILIATION_PENDING",
+                )
+                if db_ok:
+                    _tsl_last_closed_bucket.pop(symbol, None)
+                return bool(db_ok)
+            if broker_qty < quantity:
+                logger.warning(
+                    "⚠️ Broker holds only %d of %d %s shares (%s) — capping SELL quantity to %d.",
+                    broker_qty,
+                    quantity,
+                    symbol,
+                    product,
+                    broker_qty,
+                )
+                quantity = broker_qty
+        else:
+            if broker_qty >= 0:
+                logger.warning(
+                    "⚠️ Broker SHORT position already flat/closed for %s (%s, broker_qty=%d, local_qty=%d). "
+                    "Skipping cover order and marking local position CLOSED for reconciliation.",
+                    symbol,
+                    product,
+                    broker_qty,
+                    pos_quantity,
+                )
+                db_ok = close_position(
+                    symbol,
+                    exit_price,
+                    reason,
+                    exit_price_source="broker_manual_exit",
+                    reconciliation_status="RECONCILIATION_PENDING",
+                )
+                if db_ok:
+                    _tsl_last_closed_bucket.pop(symbol, None)
+                return bool(db_ok)
+            abs_qty = abs(broker_qty)
+            if abs_qty < quantity:
+                logger.warning(
+                    "⚠️ Broker holds only %d short %s shares of %d (%s) — capping cover BUY quantity to %d.",
+                    abs_qty,
+                    symbol,
+                    quantity,
+                    product,
+                    abs_qty,
+                )
+                quantity = abs_qty
+
         order_id = _send_kotak_order(
             trading_symbol = trading_symbol,
             transaction    = transaction_type,
@@ -1508,7 +1721,7 @@ def _place_sell_order_impl(
 
         if quantity < pos_quantity:
             from core.state_manager import partial_close_position
-            partial_close_position(
+            db_ok = partial_close_position(
                 symbol,
                 final_exit_price,
                 quantity,
@@ -1517,13 +1730,18 @@ def _place_sell_order_impl(
                 reconciliation_status=reconciliation_status,
             )
         else:
-            close_position(
+            db_ok = close_position(
                 symbol,
                 final_exit_price,
                 reason,
                 exit_price_source=final_exit_price_source,
                 reconciliation_status=reconciliation_status,
             )
+        if not db_ok:
+            logger.error("Exit DB persistence failed for %s (%s)", symbol, reason)
+            return False
+        if quantity >= pos_quantity:
+            _tsl_last_closed_bucket.pop(symbol, None)
         
         # ── Record trade outcome for reflection statistics ────
         try:
@@ -1532,9 +1750,12 @@ def _place_sell_order_impl(
             strategy_context = position.get("strategy", "UNKNOWN")
             confidence = position.get("confidence", 0)  # Now contains adaptive-adjusted confidence from signal
             
-            # Calculate drawdown if available (estimate from position tracking)
+            # Calculate drawdown relative to trade direction
             max_price = safe_float(position.get("max_price_during_hold"), final_exit_price)
-            drawdown = max(0, (max_price - final_exit_price) / final_exit_price * 100) if final_exit_price > 0 else 0
+            if direction == "SHORT":
+                drawdown = max(0.0, (final_exit_price - max_price) / final_exit_price * 100) if final_exit_price > 0 else 0.0
+            else:
+                drawdown = max(0.0, (max_price - final_exit_price) / final_exit_price * 100) if final_exit_price > 0 else 0.0
             
             # Get current time window for statistics
             now = datetime.now().time()
@@ -1576,7 +1797,7 @@ def _place_sell_order_impl(
             alert_sell(symbol, quantity, final_exit_price, reason, pnl)
         except Exception:
             pass
-        if TRADING_MODE == "LIVE":
+        if _get_trading_mode() == "LIVE":
             _get_available_capital(force_refresh=True)
 
     return success
@@ -1677,7 +1898,7 @@ def attempt_broker_sl_recovery():
     """
     import time as _t
 
-    if TRADING_MODE != "LIVE":
+    if _get_trading_mode() != "LIVE":
         return  # Paper mode: no real broker SL orders
 
     # ── Guard 1: Circuit breaker ─────────────────────────────────────────────
@@ -1890,7 +2111,7 @@ def _get_available_capital(force_refresh: bool = False) -> float:
     global _capital_cache, _capital_last_update, _capital_api_failures, _capital_last_fetch_ok
     import time
 
-    if TRADING_MODE == "PAPER":
+    if _get_trading_mode() == "PAPER":
         return _calculate_paper_capital_available()
 
     now = time.time()
@@ -1907,9 +2128,9 @@ def _get_available_capital(force_refresh: bool = False) -> float:
     # ── Attempt broker fetch ──────────────────────────────────────────────────
     fetch_ok = False
     try:
-        from core.kotak_client import get_client
+        from core.kotak_client import call_client_limits, get_client
         client = get_client()
-        limits = client.limits(segment="ALL", exchange="ALL", product="ALL")
+        limits = call_client_limits(client)
 
         if isinstance(limits, dict) and limits.get("stCode") == 300015:
             # Market closed response — stale cache is fine, not a failure
@@ -2036,30 +2257,27 @@ def _get_available_capital(force_refresh: bool = False) -> float:
 
 def _calculate_paper_capital_available() -> float:
     """
-    FIXED: Paper capital now properly deducted based on open positions.
-
-    Formula: available = initial_capital - deployed_in_positions + closed_pnl
+    Available free margin in PAPER mode:
+    equity_base (today's compounded capital_start + closed_pnl) - margin_blocked_by_open_positions.
     """
-    initial_capital = max(0.0, safe_float(cfg("risk", "paper_capital", 10000), 10000.0))
+    initial_capital = _paper_starting_equity()
+    allow_margin = bool(cfg("risk", "allow_margin", False))
+    leverage = max(1.0, safe_float(cfg("risk", "margin_leverage", 1.0), 1.0)) if allow_margin else 1.0
 
-    # Sum deployment in all open positions
     positions = get_open_positions()
-    deployed = sum(
-        max(0.0, safe_float(p.get("quantity", 0), 0.0)) * safe_float(p.get("entry_price", 0), 0.0)
+    margin_blocked = sum(
+        (max(0.0, safe_float(p.get("quantity", 0), 0.0)) * safe_float(p.get("entry_price", 0), 0.0)) / leverage
         for p in positions
     )
 
-    # Sum P&L from all closed positions today
     closed_pnl = get_today_gross_pnl()
-
-    # Available capital = initial - deployed + closed_pnl
-    available = initial_capital - deployed + closed_pnl
+    available = initial_capital - margin_blocked + closed_pnl
 
     logger.debug(
-        f"Paper capital: Initial={initial_capital} - Deployed={deployed} + ClosedPnL={closed_pnl} = Available={available}"
+        f"Paper capital: Start={initial_capital:.2f} - MarginBlocked={margin_blocked:.2f} + ClosedPnL={closed_pnl:.2f} = Available={available:.2f}"
     )
 
-    return max(0, available)  # Never go below zero
+    return max(0.0, available)  # Never go below zero
 
 
 def get_margin_status() -> dict:
@@ -2107,8 +2325,8 @@ def get_margin_status() -> dict:
     # 1. Starting Capital
     if stats and stats.get("capital_start") is not None:
         starting_capital = max(0.0, safe_float(stats["capital_start"], 0.0))
-    elif TRADING_MODE == "PAPER":
-        starting_capital = safe_float(cfg("risk", "paper_capital", 10000), 10000.0)
+    elif _get_trading_mode() == "PAPER":
+        starting_capital = _paper_starting_equity()
     else:
         # LIVE + capital_start not persisted yet. Raw broker "available" is only
         # FREE margin — once a position is open it collapses to the leftover
@@ -2164,7 +2382,7 @@ def get_capital_snapshot() -> dict:
     margin = get_margin_status()
     
     return {
-        "mode": TRADING_MODE,
+        "mode": _get_trading_mode(),
         "starting_capital": round(margin['starting_capital'], 2),
         "account_equity": round(margin['account_equity'], 2),
         "gross_exposure": round(margin['gross_exposure'], 2),
@@ -2230,49 +2448,36 @@ def update_trailing_stop_losses(live_prices: dict[str, float]):
                 
                 if profit_pct >= _tgt_pct and _qty > 0:
                     _exit_qty = max(1, int(_qty * _fraction))
-                    # L5 FIX: persist the PARTIAL_PROFIT_DONE guard BEFORE selling. If the
-                    # notes write fails, skip the sell this cycle — otherwise a swallowed
-                    # write meant the guard never stuck and the position was partially sold
-                    # again on every subsequent loop.
-                    _guard_ok = False
-                    try:
-                        from core.state_manager import update_position_notes
-                        _new_notes = (_notes + " | PARTIAL_PROFIT_DONE").strip(" | ")
-                        update_position_notes(symbol, _new_notes)
-                        _guard_ok = True
-                    except Exception as _guard_err:
-                        logger.error(
-                            "Partial-profit guard write failed for %s (%s); skipping partial "
-                            "exit to avoid repeated sells", symbol, _guard_err,
-                        )
-                    if _guard_ok:
-                        logger.info(
-                            "[PartialProfit] %s Profit %.2f%% >= %.2f%% | %s | "
-                            "Exiting %d/%d shares @ Rs%.2f (fraction=%.0f%%)",
-                            direction, profit_pct * 100, _tgt_pct * 100, symbol, _exit_qty, _qty, current, _fraction * 100
-                        )
-                        place_sell_order(
-                            symbol         = symbol,
-                            exit_price     = current,
-                            reason         = "PARTIAL_PROFIT_TARGET",
-                            quantity       = _exit_qty,
-                        )
+                    logger.info(
+                        "[PartialProfit] %s Profit %.2f%% >= %.2f%% | %s | "
+                        "Exiting %d/%d shares @ Rs%.2f (fraction=%.0f%%)",
+                        direction, profit_pct * 100, _tgt_pct * 100, symbol, _exit_qty, _qty, current, _fraction * 100
+                    )
+                    _pp_ok = place_sell_order(
+                        symbol         = symbol,
+                        exit_price     = current,
+                        reason         = "PARTIAL_PROFIT_TARGET",
+                        quantity       = _exit_qty,
+                    )
+                    if _pp_ok:
+                        if _exit_qty >= _qty:
+                            _tsl_last_closed_bucket.pop(symbol, None)
+                            continue
+                        position["quantity"] = _qty - _exit_qty
+                        try:
+                            from core.state_manager import update_position_notes
+                            _new_notes = (_notes + " | PARTIAL_PROFIT_DONE").strip(" | ")
+                            update_position_notes(symbol, _new_notes)
+                            position["notes"] = _new_notes
+                        except Exception as _guard_err:
+                            logger.error("Partial-profit note save failed for %s: %s", symbol, _guard_err)
 
-
-        # ─────────────────────────────────────────────────────────
-        # RSI EXIT: Exit position when RSI > threshold
-        # Research-proven: fraction=1.0 (full exit) gives +31.9% vs +21.8% with half-exit
-        # Controlled via trading_settings.json:
-        #   "partial_exit_rsi_enabled": true
-        #   "partial_exit_rsi_threshold": 72
-        #   "partial_exit_fraction": 1.0   ← full exit (was 0.5 for half-exit)
-        #   "partial_exit_mode": "full"
-        # ─────────────────────────────────────────────────────────
-        direction = position.get("action", "LONG")
 
         # ─────────────────────────────────────────────────────────
         # RSI EXIT: Exit position when RSI > threshold (Long) or RSI < threshold (Short)
         # ─────────────────────────────────────────────────────────
+        direction = position.get("action", "LONG")
+
         if bool(cfg("risk", "partial_exit_rsi_enabled", False)):
             _notes = str(position.get("notes") or "")
             if "PARTIAL_EXIT_DONE" not in _notes:
@@ -2286,9 +2491,6 @@ def update_trailing_stop_losses(live_prices: dict[str, float]):
                     from core.data_fetcher import get_candle_history
                     from core.strategy import _build_indicators
                     import pandas as pd
-                    # L1 FIX: get_candle_history has no `max_candles` kwarg — the old
-                    # call raised TypeError (swallowed below), so this RSI exit never
-                    # fired. Fetch the history and slice the last 30 closed candles.
                     _hist = get_candle_history(symbol)
                     if _hist:
                         _hist = _hist[-30:]
@@ -2310,29 +2512,49 @@ def update_trailing_stop_losses(live_prices: dict[str, float]):
 
                     if is_rsi_exit:
                         _exit_qty = max(1, int(_qty * _fraction))
-                        # L5 FIX: persist the guard BEFORE selling; skip if it fails.
-                        _guard_ok = False
-                        try:
-                            from core.state_manager import update_position_notes
-                            _new_notes = (_notes + " | PARTIAL_EXIT_DONE").strip(" | ")
-                            update_position_notes(symbol, _new_notes)
-                            _guard_ok = True
-                        except Exception as _guard_err:
-                            logger.error(
-                                "RSI-exit guard write failed for %s (%s); skipping to avoid "
-                                "repeated sells", symbol, _guard_err,
-                            )
-                        if _guard_ok:
-                            logger.info(
-                                "[PartialExit] %s RSI=%.1f | %s | Exiting %d/%d shares @ Rs%.2f",
-                                direction, _live_rsi, symbol, _exit_qty, _qty, current
-                            )
-                            place_sell_order(
-                                symbol         = symbol,
-                                exit_price     = current,
-                                reason         = "PARTIAL_EXIT_RSI",
-                                quantity       = _exit_qty,
-                            )
+                        logger.info(
+                            "[PartialExit] %s RSI=%.1f | %s | Exiting %d/%d shares @ Rs%.2f",
+                            direction, _live_rsi, symbol, _exit_qty, _qty, current
+                        )
+                        _rsi_ok = place_sell_order(
+                            symbol         = symbol,
+                            exit_price     = current,
+                            reason         = "PARTIAL_EXIT_RSI",
+                            quantity       = _exit_qty,
+                        )
+                        if _rsi_ok:
+                            if _exit_qty >= _qty:
+                                _tsl_last_closed_bucket.pop(symbol, None)
+                                continue
+                            position["quantity"] = _qty - _exit_qty
+                            try:
+                                from core.state_manager import update_position_notes
+                                _new_notes = (_notes + " | PARTIAL_EXIT_DONE").strip(" | ")
+                                update_position_notes(symbol, _new_notes)
+                                position["notes"] = _new_notes
+                            except Exception as _guard_err:
+                                logger.error("RSI-exit note save failed for %s: %s", symbol, _guard_err)
+
+        # Evaluate TSL on 5m candle close (backtest parity) or live tick
+        tsl_eval_price = current
+        if bool(cfg("risk", "tsl_evaluate_on_candle_close", True)):
+            try:
+                from core.data_fetcher import get_candle_history
+                _closed = get_candle_history(symbol, include_current=False)
+                if not _closed:
+                    continue
+                _last_c = _closed[-1]
+                _bkey = str(_last_c.get("bucket") or _last_c.get("bucket_time") or _last_c.get("timestamp") or len(_closed))
+                if _tsl_last_closed_bucket.get(symbol) == _bkey:
+                    continue
+                _entry_t = str(position.get("entry_time") or "").replace("T", " ")
+                _ct = str(_last_c.get("bucket") or _last_c.get("bucket_time") or _last_c.get("timestamp") or "").replace("T", " ")
+                if _entry_t and _ct and len(_ct) >= 16 and len(_entry_t) >= 16 and _ct[:16] < _entry_t[:16]:
+                    continue
+                _tsl_last_closed_bucket[symbol] = _bkey
+                tsl_eval_price = safe_float(_last_c.get("close"), current)
+            except Exception:
+                tsl_eval_price = current
 
         # Get current TSL activation state
         tsl_state        = get_tsl_activation_state(symbol)
@@ -2342,23 +2564,20 @@ def update_trailing_stop_losses(live_prices: dict[str, float]):
         # PHASE 1: Check if TSL should be activated (not yet active)
         # ─────────────────────────────────────────────────────────
         if not is_tsl_activated:
-            # Calculate activation threshold
             sl_percent = abs(entry_price - initial_sl) / entry_price
             if direction == "LONG":
                 activation_threshold = entry_price + (entry_price * sl_percent * tsl_activation_ratio)
-                activation_hit = current >= activation_threshold
+                activation_hit = tsl_eval_price >= activation_threshold
             else:
                 activation_threshold = entry_price - (entry_price * sl_percent * tsl_activation_ratio)
-                activation_hit = current <= activation_threshold
+                activation_hit = tsl_eval_price <= activation_threshold
             
-            # Check if price reached activation threshold
             if activation_hit:
-                # TSL activates!
-                update_tsl_activation_state(symbol, True, current, tsl_mode)
-                profit_pct = round(((current - entry_price) / entry_price) * 100, 2) if direction == "LONG" else round(((entry_price - current) / entry_price) * 100, 2)
+                update_tsl_activation_state(symbol, True, tsl_eval_price, tsl_mode)
+                profit_pct = round(((tsl_eval_price - entry_price) / entry_price) * 100, 2) if direction == "LONG" else round(((entry_price - tsl_eval_price) / entry_price) * 100, 2)
                 logger.info(
                     f"🎯 TSL ACTIVATED | {symbol} | "
-                    f"Price ₹{current} | Entry ₹{entry_price} | "
+                    f"Price ₹{tsl_eval_price} | Entry ₹{entry_price} | "
                     f"Profit +{profit_pct}% | "
                     f"Mode: {tsl_mode.upper()}"
                 )
@@ -2369,39 +2588,51 @@ def update_trailing_stop_losses(live_prices: dict[str, float]):
         # ─────────────────────────────────────────────────────────
         if is_tsl_activated:
             tsl_pct = max(0.0001, min(0.20, safe_float(cfg("risk", "trailing_sl_percent", 0.008), 0.008)))
+            effective_mode = str(tsl_state.get("tsl_mode") or tsl_mode).lower()
             
-            if tsl_mode == "trailing":
-                # Trailing mode: SL moves up with price, never down (LONG), or down with price, never up (SHORT)
+            if effective_mode == "trailing":
                 if direction == "LONG":
-                    raw_tsl = current * (1 - tsl_pct)
+                    raw_tsl = tsl_eval_price * (1 - tsl_pct)
                     new_tsl = round_to_tick(raw_tsl)
                     trail_valid = new_tsl > current_tsl
                 else:
-                    raw_tsl = current * (1 + tsl_pct)
+                    raw_tsl = tsl_eval_price * (1 + tsl_pct)
                     new_tsl = round_to_tick(raw_tsl)
                     trail_valid = new_tsl < current_tsl if current_tsl > 0 else True
                 
                 if trail_valid:
-                    update_trailing_sl(symbol, new_tsl)
-                    logger.info(
-                        f"📈 TRAILING SL | {symbol} | "
-                        f"₹{current_tsl} → ₹{new_tsl}"
-                    )
-
-                    # Modify Kotak's SL order in LIVE mode
-                    if TRADING_MODE == "LIVE":
+                    sl_mod_ok = True
+                    if _get_trading_mode() == "LIVE":
                         sl_order_id = position.get("kotak_sl_order_id")
                         if sl_order_id:
-                            _modify_sl_order(
+                            sl_mod_ok = _modify_sl_order(
                                 sl_order_id,
                                 new_tsl,
                                 position["quantity"],
                                 "S" if direction == "LONG" else "B"
                             )
+                    update_trailing_sl(symbol, new_tsl)
+                    logger.info(
+                        f"📈 TRAILING SL | {symbol} | "
+                        f"₹{current_tsl} → ₹{new_tsl}"
+                        f"{'' if sl_mod_ok else ' (broker SL modify failed — software TSL updated)'}"
+                    )
             
-            elif tsl_mode == "locked":
-                # Locked mode: SL stays fixed at activation price (no update needed)
-                pass
+            elif effective_mode == "locked":
+                be_sl = round_to_tick(entry_price)
+                lock_valid = (be_sl > current_tsl) if direction == "LONG" else (be_sl < current_tsl if current_tsl > 0 else True)
+                if lock_valid:
+                    if _get_trading_mode() == "LIVE":
+                        sl_order_id = position.get("kotak_sl_order_id")
+                        if sl_order_id:
+                            _modify_sl_order(
+                                sl_order_id,
+                                be_sl,
+                                position["quantity"],
+                                "S" if direction == "LONG" else "B"
+                            )
+                    update_trailing_sl(symbol, be_sl)
+                    logger.info("🔒 TSL LOCKED @ BREAKEVEN | %s | ₹%s → ₹%s", symbol, current_tsl, be_sl)
 
 
 
@@ -2421,40 +2652,40 @@ def check_max_daily_loss() -> bool:
     
     # Use INITIAL capital for loss limit calculation, not available capital
     # (available capital gets reduced when positions are deployed, which incorrectly constrains the loss limit)
-    if TRADING_MODE == "PAPER":
-        initial_capital = safe_float(cfg("risk", "paper_capital", 100000), 100000.0)
+    if _get_trading_mode() == "PAPER":
+        initial_capital = max(1.0, _paper_starting_equity())
     else:
-        # F019 FIX: Use the persistent start-of-day capital established by FX06
         from core.state_manager import get_today_stats
         stats = get_today_stats()
         if stats and stats.get("capital_start") is not None:
             initial_capital = max(1.0, safe_float(stats["capital_start"], 0.0))
         else:
-            # Bug2 FIX: capital_start not persisted yet — reuse get_margin_status()'s
-            # reconstructed starting capital (adds back open-position margin) instead
-            # of raw free margin, which would understate the loss limit after a trade.
             initial_capital = max(1.0, safe_float(get_margin_status().get("starting_capital"), 100000.0))
     
     max_daily_loss_pct = max(0.0, min(1.0, safe_float(cfg("risk", "max_daily_loss_percent", 0.05), 0.05)))
     max_daily_loss = -(initial_capital * max_daily_loss_pct)
 
     if total_pnl <= max_daily_loss:
-        logger.warning(
-            f"🚨 MAX DAILY LOSS HIT | "
-            f"Total P&L: ₹{total_pnl:.2f} (realized ₹{gross_pnl:.2f} + unrealized ₹{unrealized_pnl:.2f}) | "
-            f"Limit: ₹{max_daily_loss:.2f} | "
-            f"No new trades today."
-        )
-        try:
-            from core.circuit_breaker import halt_all_trading
-            halt_all_trading(f"Max daily loss ₹{total_pnl:.2f}")
-            alert_critical(
-                f"Max daily loss hit: ₹{total_pnl:.2f} "
-                f"(realized ₹{gross_pnl:.2f} + unrealized ₹{unrealized_pnl:.2f}, "
-                f"limit ₹{max_daily_loss:.2f}). New trades halted."
+        global _last_daily_loss_halt_date
+        today_s = datetime.now().strftime("%Y-%m-%d")
+        if _last_daily_loss_halt_date != today_s:
+            _last_daily_loss_halt_date = today_s
+            logger.warning(
+                f"🚨 MAX DAILY LOSS HIT | "
+                f"Total P&L: ₹{total_pnl:.2f} (realized ₹{gross_pnl:.2f} + unrealized ₹{unrealized_pnl:.2f}) | "
+                f"Limit: ₹{max_daily_loss:.2f} | "
+                f"No new trades today."
             )
-        except Exception:
-            pass
+            try:
+                from core.circuit_breaker import halt_all_trading
+                halt_all_trading(f"Max daily loss ₹{total_pnl:.2f}")
+                alert_critical(
+                    f"Max daily loss hit: ₹{total_pnl:.2f} "
+                    f"(realized ₹{gross_pnl:.2f} + unrealized ₹{unrealized_pnl:.2f}, "
+                    f"limit ₹{max_daily_loss:.2f}). New trades halted."
+                )
+            except Exception:
+                pass
         return True
     return False
  
@@ -2545,6 +2776,7 @@ def squareoff_all_intraday(live_prices: dict[str, float] | None = None, **kwargs
 
     _squareoff_done = True
     _squareoff_done_date = _today
+    _tsl_last_closed_bucket.clear()
     if was_active:
         resume_entries("EOD_SQUAREOFF_COMPLETE")
     else:
@@ -2552,16 +2784,16 @@ def squareoff_all_intraday(live_prices: dict[str, float] | None = None, **kwargs
 
 
 def get_portfolio_snapshot() -> dict:
-    if TRADING_MODE == "PAPER":
+    if _get_trading_mode() == "PAPER":
         return {
             "mode":           "PAPER",
             "open_positions": get_open_positions(),
             "count":          len(get_open_positions()),
         }
     try:
-        from core.kotak_client import get_client
+        from core.kotak_client import call_client_limits, get_client
         client   = get_client()
-        limits   = client.limits(segment="ALL", exchange="ALL", product="ALL")
+        limits   = call_client_limits(client)
         holdings = client.holdings()
         return {"mode": "LIVE", "limits": limits, "holdings": holdings}
     except Exception as e:
@@ -2677,7 +2909,7 @@ def _send_kotak_order(
     order_kwargs = dict(
         exchange_segment   = "nse_cm",  # ✅ Valid: "nse_cm" is accepted by NeoAPI 2.x
         product            = product,
-        price              = str(order_price),
+        price              = f"{safe_float(order_price, 0.0):.2f}",
         order_type         = normalized_order_type,
         quantity           = str(quantity),
         validity           = "DAY",
@@ -3043,10 +3275,10 @@ def _modify_sl_order(
         response = call_broker_api(
             client.modify_order,
             order_id           = order_id,
-            price              = str(broker_limit_price),
+            price              = f"{broker_limit_price:.2f}",
             quantity           = str(quantity),
             disclosed_quantity = "0",
-            trigger_price      = str(broker_trigger_price),
+            trigger_price      = f"{broker_trigger_price:.2f}",
             validity           = "DAY",
             order_type         = "SL",
         )

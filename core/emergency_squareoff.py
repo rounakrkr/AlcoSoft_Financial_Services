@@ -192,7 +192,7 @@ def emergency_square_off_all() -> dict:
 
         except Exception as e:
             logger.error(f"  ❌ Exception closing {symbol}: {e}", exc_info=True)
-            audit_system_error(f"Emergency squareoff failed for {symbol}: {e}")
+            audit_system_error("EMERGENCY_SQUAREOFF_ERROR", f"Emergency squareoff failed for {symbol}: {e}")
             failed.append({
                 'symbol': symbol,
                 'qty': qty,

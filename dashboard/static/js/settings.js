@@ -230,18 +230,31 @@ async function saveSettings(ev) {
     return meta ? meta.getAttribute('content') : '';
   }
 
-  const saveRes = await fetch('/api/settings', {
-    method: 'POST',
-    headers: { 
-      'Content-Type': 'application/json',
-      'X-CSRFToken': getCsrfToken()
-    },
-    body: JSON.stringify(updates),
-  });
-  
-  const out = await saveRes.json();
+  async function submitSave(payload) {
+    const saveRes = await fetch('/api/settings', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRFToken': getCsrfToken()
+      },
+      body: JSON.stringify(payload),
+    });
+    return { saveRes, out: await saveRes.json() };
+  }
+
+  let { saveRes, out } = await submitSave(updates);
+  if (saveRes.status === 409 && out.requires_confirmation) {
+    const confirmed = window.confirm(
+      (out.error || 'Risk-critical settings modified while positions are OPEN.') +
+      '\n\nApply changes anyway?'
+    );
+    if (confirmed) {
+      ({ saveRes, out } = await submitSave({ ...updates, confirm_risky_change: true }));
+    }
+  }
+
   const toast = document.getElementById('toast');
-  
+
   if (saveRes.ok) {
     toast.className = 'toast show success';
     toast.textContent = '✅ Settings saved! main.py picks up changes within ~5 seconds.';
