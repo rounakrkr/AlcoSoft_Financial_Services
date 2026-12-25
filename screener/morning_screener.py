@@ -46,9 +46,20 @@ _UPSTOX_FAILED_UNTIL:  dict[str, float] = {}
 _screener_instrument_cache: dict[str, str] = {}
 _screener_instrument_cache_loaded: bool = False
 
-import niftystocks.ns as ns
-
-# ── Stock Universe (Configurable) ────────────────────────────
+# ── Stock Universe (Official Nifty Midcap 50) ────────────────
+_OFFICIAL_MIDCAP50_CSV_URL = "https://www.niftyindices.com/IndexConstituent/ind_niftymidcap50list.csv"
+_OFFICIAL_MIDCAP50_FALLBACK_2026 = [
+    "APLAPOLLO", "ASHOKLEY", "AUBANK", "AUROPHARMA", "BHARATFORG",
+    "BHEL", "DABUR", "DIXON", "FEDERALBNK", "FORTIS",
+    "GLENMARK", "GMRAIRPORT", "GODREJPROP", "GVT&D", "HAVELLS",
+    "HEROMOTOCO", "HINDPETRO", "ICICIGI", "IDFCFIRSTB", "INDHOTEL",
+    "INDUSINDBK", "INDUSTOWER", "JSWENERGY", "LAURUSLABS", "LUPIN",
+    "MANKIND", "MARICO", "MCX", "MFSL", "NATIONALUM",
+    "NAUKRI", "NHPC", "NMDC", "NYKAA", "OIL",
+    "PAYTM", "PERSISTENT", "PHOENIXLTD", "POLICYBZR", "PRESTIGE",
+    "RECLTD", "SRF", "SUZLON", "SWIGGY", "TIINDIA",
+    "UNITDSPR", "UPL", "VMM", "WAAREEENER", "YESBANK",
+]
 _EXCLUDED_DELISTED = {"IBULHSGFIN", "IBULLSLTD"}
 _symbol_translation = {
     "AMARAJABAT": "ARE&M",
@@ -61,20 +72,42 @@ _symbol_translation = {
     "TATAMOTOR": "TATAMOTORS",
     "ZOMATO": "ETERNAL",
 }
-try:
-    MIDCAP_50 = ns.get_nifty_midcap50()
-    MIDCAP_50 = [
+
+
+def _load_official_midcap50() -> list[str]:
+    """Fetch official NSE Nifty Midcap 50 CSV; fall back to verified Dec 2026 snapshot."""
+    raw_syms: list[str] = []
+    try:
+        import csv
+        import io
+        resp = requests.get(
+            _OFFICIAL_MIDCAP50_CSV_URL,
+            headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*"},
+            timeout=8,
+        )
+        if resp.status_code == 200 and "Symbol" in resp.text:
+            parsed = [
+                (row.get("Symbol") or "").strip().upper()
+                for row in csv.DictReader(io.StringIO(resp.text))
+            ]
+            parsed = [s for s in parsed if s]
+            if 40 <= len(parsed) <= 55:
+                raw_syms = parsed
+    except Exception as e:
+        logger.warning("Official Nifty Midcap 50 CSV fetch failed (%s); using Dec 2026 snapshot.", e)
+
+    if not raw_syms:
+        raw_syms = list(_OFFICIAL_MIDCAP50_FALLBACK_2026)
+
+    translated = [
         _symbol_translation.get(sym, sym)
-        for sym in MIDCAP_50
+        for sym in raw_syms
         if sym not in _EXCLUDED_DELISTED
     ]
-    # Preserve order while deduplicating any post-translation collisions
-    MIDCAP_50 = list(dict.fromkeys(MIDCAP_50))
-except Exception as e:
-    logger.error(f"Failed to fetch Midcap 50 from niftystocks: {e}")
-    MIDCAP_50 = [
-        "IDEA", "YESBANK", "IDFCFIRSTB", "PNB", "BANKBARODA", "BHEL", "SAIL", "ETERNAL", "UNIONBANK", "BANKINDIA", "GMRAIRPORT", "NHPC", "SUZLON", "TVSMOTOR", "ASHOKLEY", "BANDHANBNK", "FEDERALBNK", "LTF", "ABCAPITAL", "M&MFIN", "CHOLAFIN", "RECLTD", "PFC", "LICHSGFIN", "SRF", "AUBANK", "VOLTAS", "CUMMINSIND", "BHARATFORG", "ASTRAL", "BALKRISIND", "GODREJPROP", "OBEROIRLTY", "PERSISTENT", "COFORGE", "LTM", "LTTS", "TATACOMM", "JUBLFOOD", "ESCORTS", "POLYCAB", "APOLLOTYRE", "MRF", "PAGEIND", "PIIND", "TRENT", "COROMANDEL", "MAXHEALTH", "SYNGENE", "LAURUSLABS"
-    ]
+    return list(dict.fromkeys(translated))
+
+
+MIDCAP_50 = _load_official_midcap50()
 
 def _screener_counts():
     total = int(cfg("screener", "screener_total_stocks", 25))

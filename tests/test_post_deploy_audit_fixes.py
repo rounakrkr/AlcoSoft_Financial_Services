@@ -42,8 +42,10 @@ class TestPostDeployAuditFixes(unittest.TestCase):
         self.assertEqual(_symbol_translation.get("MINDTREE"), "LTM")
         self.assertEqual(_symbol_translation.get("LTIMINDTREE"), "LTM")
         self.assertEqual(_symbol_translation.get("LTIM"), "LTM")
-        self.assertIn("LTM", MIDCAP_50)
+        self.assertEqual(len(MIDCAP_50), 50)
+        self.assertIn("DIXON", MIDCAP_50)
         self.assertNotIn("LTIM", MIDCAP_50)
+        self.assertNotIn("BEL", MIDCAP_50)
 
     def test_alert_buy_supports_long_and_short_labels(self):
         from core.alerts import NotificationService, alert_buy

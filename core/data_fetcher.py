@@ -62,6 +62,9 @@ _quotes_fallback_thread: threading.Thread | None = None
 # Latest raw tick per symbol
 _latest_tick: dict[str, dict] = {}
 
+# Official exchange day-open price per symbol (survives mid-day restarts)
+_today_open: dict[str, float] = {}
+
 # Rolling candle history per symbol (deque auto-drops oldest)
 _candle_history: dict[str, deque] = defaultdict(
     lambda: deque(maxlen=MAX_CANDLE_HISTORY)
@@ -178,6 +181,7 @@ def reset_daily_market_state():
     global _last_tick_log, _last_stats_publish, _last_tick_timestamp, _reconnect_attempts, _market_state_date
     with _lock:
         _latest_tick.clear()
+        _today_open.clear()
         _candle_history.clear()
         _current_candle.clear()
         _tick_counts.clear()
@@ -316,6 +320,7 @@ def _process_tick(tick: dict):
         or tick.get("iv")  # index feed
     )
     volume = _parse_float(tick.get("v") or tick.get("volume"))
+    day_open = _parse_float(tick.get("o") or tick.get("open_price"))
 
     if not token or ltp <= 0:
         return
@@ -336,6 +341,9 @@ def _process_tick(tick: dict):
         reset_daily_market_state()
 
     with _lock:
+        if day_open > 0 and symbol not in _today_open:
+            _today_open[symbol] = day_open
+
         # Update latest tick
         _latest_tick[symbol] = {
             "symbol":    symbol,
@@ -614,9 +622,12 @@ def get_forming_open(symbol: str) -> float | None:
 
 
 def get_today_open(symbol: str) -> float | None:
-    """Returns today's 09:15+ opening tick price (from earliest today candle or forming candle)."""
+    """Returns today's official exchange open (from tick feed) if seen, else earliest today candle open."""
     today_prefix = datetime.now().strftime("%Y-%m-%d")
     with _lock:
+        official_open = _today_open.get(symbol)
+        if official_open and official_open > 0:
+            return official_open
         for candle in _candle_history.get(symbol, ()):
             bucket = str(candle.get("bucket", ""))
             if bucket.startswith(today_prefix):
@@ -932,7 +943,15 @@ def _quotes_row_to_tick(row: dict) -> dict | None:
     return {
         "tk": str(token),
         "ltp": ltp,
-        "v": _parse_float(row.get("last_volume") or row.get("v") or row.get("volume")),
+        # Prefer cumulative day volume fields over last_volume (which may be last-trade qty)
+        "v": _parse_float(
+            row.get("volume")
+            or row.get("total_volume")
+            or row.get("total_traded_volume")
+            or row.get("ttq")
+            or row.get("v")
+            or row.get("last_volume")
+        ),
         "o": _parse_float(ohlc.get("open")),
         "c": _parse_float(ohlc.get("close")),
     }

@@ -1121,6 +1121,7 @@ def _place_entry_order_impl(
             {"side": direction, "qty": quantity, "price": entry_price, "product": product},
         )
         verification = wait_for_order_verification(trade["order_id"], timeout_sec=45)
+        _skip_broker_sl = False
         if verification == "REJECTED":
             logger.error(
                 f"❌ BUY explicitly rejected by broker for {symbol} — "
@@ -1128,11 +1129,11 @@ def _place_entry_order_impl(
             )
             raise OrderExecutionError(f"BUY rejected for {symbol}")
         elif verification == "TIMEOUT":
-            # E2 FIX: don't blindly assume a timed-out BUY filled. Re-query the broker
-            # order status once. If it explicitly REJECTED/CANCELLED, do NOT save a phantom
-            # local position. If COMPLETE, proceed. If still pending/unknown, save it but
-            # flag it and mark it reconciliation-pending so the reconciler verifies/cleans it.
+            # Guard against phantom local positions and naked broker SL-M orders:
+            # re-check status, cancel still-open timed-out entry, re-verify fills,
+            # and never place a broker SL for an unconfirmed/zero-fill entry.
             _resolved = "UNKNOWN"
+            _filled = 0
             try:
                 from core.order_verifier import (
                     fetch_kotak_order_row,
@@ -1142,33 +1143,81 @@ def _place_entry_order_impl(
                 _row = fetch_kotak_order_row(trade["order_id"])
                 if _row is not None:
                     _resolved = normalize_kotak_status(_row.get("ordSt"))
-                    _filled = extract_broker_fill_qty(_row)
-                    if _filled and _filled > 0 and _resolved not in ("COMPLETE",):
-                        _resolved = "COMPLETE"
+                    _filled = int(extract_broker_fill_qty(_row) or 0)
             except Exception as _recheck_err:
                 logger.warning("BUY timeout re-check failed for %s: %s", symbol, _recheck_err)
 
-            if _resolved in ("REJECTED", "CANCELLED"):
+            if _resolved in ("REJECTED", "CANCELLED") and _filled <= 0:
                 logger.error(
-                    f"❌ BUY timed out and broker status is {_resolved} for {symbol} — "
+                    f"❌ BUY timed out and broker status is {_resolved} (0 filled) for {symbol} — "
                     f"not saving local position (order_id={trade['order_id']})"
                 )
                 raise OrderExecutionError(f"BUY {_resolved} (post-timeout) for {symbol}")
 
-            if _resolved == "COMPLETE":
+            if _resolved != "COMPLETE" and _filled <= 0:
+                # Cancel the stale entry order so it cannot fill after we give up waiting.
+                try:
+                    _cancel_kotak_order(trade["order_id"])
+                except Exception as _cancel_err:
+                    logger.warning("BUY timeout cancel attempt failed for %s: %s", symbol, _cancel_err)
+                try:
+                    from core.order_verifier import (
+                        fetch_kotak_order_row,
+                        normalize_kotak_status,
+                        extract_broker_fill_qty,
+                    )
+                    _row2 = fetch_kotak_order_row(trade["order_id"])
+                    if _row2 is not None:
+                        _resolved = normalize_kotak_status(_row2.get("ordSt"))
+                        _filled = int(extract_broker_fill_qty(_row2) or 0)
+                except Exception as _recheck2_err:
+                    logger.warning("BUY post-cancel status check failed for %s: %s", symbol, _recheck2_err)
+
+            if _resolved in ("REJECTED", "CANCELLED") and _filled <= 0:
+                logger.error(
+                    f"❌ BUY timed out and cancelled cleanly (0 filled) for {symbol} — "
+                    f"not saving local position (order_id={trade['order_id']})"
+                )
+                raise OrderExecutionError(f"BUY {_resolved} (post-timeout cancel) for {symbol}")
+
+            if _filled > 0 and _filled < quantity:
+                logger.warning(
+                    f"⚠️ BUY timed out with partial fill ({_filled}/{quantity}) for {symbol} — "
+                    f"sizing local position and broker SL strictly to filled qty {_filled}."
+                )
+                quantity = _filled
+                trade["quantity"] = _filled
+                trade["reconciliation_status"] = "RECONCILIATION_PENDING"
+                trade["notes"] = f"PARTIAL_ENTRY_TIMEOUT: {_filled} filled"
+            elif _resolved == "COMPLETE":
                 logger.info(
                     f"✅ BUY timeout resolved as COMPLETE on re-check for {symbol} "
                     f"(order_id={trade['order_id']})"
                 )
-            else:
-                logger.warning(
-                    f"⚠️ BUY verification timed out for {symbol} and broker status is "
-                    f"'{_resolved}'. Saving as UNVERIFIED and flagging for reconciliation "
-                    f"to prevent both double-buy and untracked phantom fills. "
+            elif _filled > 0:
+                logger.info(
+                    f"✅ BUY timeout resolved with {_filled} shares filled for {symbol} "
                     f"(order_id={trade['order_id']})"
                 )
-                trade["notes"] = "UNVERIFIED: Broker confirmation timed out"
+            else:
+                logger.critical(
+                    f"🚨 BUY verification timed out for {symbol} and cancel/status stayed "
+                    f"'{_resolved}' with 0 confirmed fills. Saving as UNVERIFIED_ENTRY_TIMEOUT "
+                    f"and SKIPPING broker SL-M to prevent opening a naked reverse position! "
+                    f"(order_id={trade['order_id']})"
+                )
+                _skip_broker_sl = True
+                trade["sl_order_id"] = ""
+                trade["notes"] = "UNVERIFIED_ENTRY_TIMEOUT: Broker confirmation timed out"
                 trade["reconciliation_status"] = "RECONCILIATION_PENDING"
+                try:
+                    alert_critical(
+                        f"🚨 BUY entry TIMEOUT unconfirmed for {symbol} ({trade['order_id']}). "
+                        f"Status={_resolved}, filled=0. Broker SL-M SKIPPED to prevent naked position. "
+                        f"Check Kotak order book manually!"
+                    )
+                except Exception:
+                    pass
 
         logger.info(f"✅ BUY verified on broker | Symbol: {symbol} | Qty: {quantity} | Product: {product} | SL: ₹{stop_loss}")
 
@@ -1185,12 +1234,15 @@ def _place_entry_order_impl(
         _SL_MAX_EXT_RETRIES = 3
         _SL_RETRY_DELAY_SEC = 2
 
-        logger.info(
-            f"🔄 Placing broker SL for {symbol} | "
-            f"Qty: {quantity} | Trigger: ₹{stop_loss} | Trading symbol: {trading_symbol}"
-        )
+        if _skip_broker_sl:
+            trade["sl_order_id"] = ""
+        else:
+            logger.info(
+                f"🔄 Placing broker SL for {symbol} | "
+                f"Qty: {quantity} | Trigger: ₹{stop_loss} | Trading symbol: {trading_symbol}"
+            )
 
-        for _sl_attempt in range(1, _SL_MAX_EXT_RETRIES + 1):
+        for _sl_attempt in (() if _skip_broker_sl else range(1, _SL_MAX_EXT_RETRIES + 1)):
             try:
                 trade["sl_order_id"] = _send_kotak_sl_order(
                     trading_symbol   = trading_symbol,
@@ -1256,7 +1308,7 @@ def _place_entry_order_impl(
         # unprotected, alert the operator, and rely on the strategy loop's SL recovery
         # function to re-attempt broker-side SL placement on every subsequent iteration.
         # ─────────────────────────────────────────────────────────────────────────────
-        if not trade["sl_order_id"]:
+        if not trade["sl_order_id"] and not _skip_broker_sl:
             logger.critical(
                 f"🚨 CRITICAL: Broker SL-M FAILED for {symbol} after {_SL_MAX_EXT_RETRIES} attempts. "
                 f"Position will be saved with SOFTWARE-ONLY protection. "
@@ -1927,6 +1979,12 @@ def attempt_broker_sl_recovery():
         # This is immune to notes-field overwrites by reconciliation or any
         # other code path that legitimately annotates the notes column.
         if sl_order_id:
+            continue
+
+        # Never auto-place a broker SL-M for an unconfirmed timed-out entry order
+        # (could open a naked reverse position if the entry never filled).
+        if "UNVERIFIED_ENTRY_TIMEOUT" in str(position.get("notes") or ""):
+            logger.debug("SL recovery skipped for %s: unverified entry timeout pending manual/broker reconciliation.", symbol)
             continue
 
         # ── Guard 2: Exponential backoff ────────────────────────────────────
